@@ -1,0 +1,6 @@
+{
+  "name": "AgriMart",
+  "description": "India's multi-vendor agriculture marketplace connecting verified farmers directly with customers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

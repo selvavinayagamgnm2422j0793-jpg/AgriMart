@@ -1,0 +1,1210 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // Core Primitives
+    // ------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'selvavinayagam603@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isApprovedFarmer() {
+      return isVerified() &&
+        exists(/databases/$(database)/documents/farmerProfiles/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/farmerProfiles/$(request.auth.uid)).data.verificationStatus == 'approved';
+    }
+
+    function isApprovedDeliveryPartner() {
+      return isVerified() &&
+        exists(/databases/$(database)/documents/deliveryPartners/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/deliveryPartners/$(request.auth.uid)).data.verificationStatus == 'approved';
+    }
+
+    function isActiveUser() {
+      return isVerified() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active';
+    }
+
+    function isValidStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptStr(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isNonNegNum(val) {
+      return (val is int || val is float) && val >= 0;
+    }
+
+    function isPosNum(val) {
+      return (val is int || val is float) && val > 0;
+    }
+
+    function isValidStringList(data, key, maxItems) {
+      return key in data &&
+        data[key] is list &&
+        data[key].size() <= maxItems &&
+        (data[key].size() == 0 || data[key][0] is string);
+    }
+
+    function isValidMapList(data, key, maxItems) {
+      return key in data &&
+        data[key] is list &&
+        data[key].size() <= maxItems &&
+        (data[key].size() == 0 || data[key][0] is map);
+    }
+
+    // ------------------------------------------------------------------
+    // Validation Blueprints (called on both create and update)
+    // ------------------------------------------------------------------
+    function isValidAdminRecord(d) {
+      return d.keys().hasAll(['uid', 'email', 'grantedAt']) &&
+        d.keys().hasOnly(['uid', 'email', 'grantedAt']) &&
+        isValidId(d.uid) &&
+        isValidStr(d.email, 3, 160) &&
+        d.grantedAt is timestamp;
+    }
+
+    function isValidUser(d) {
+      return d.keys().hasAll(['uid', 'fullName', 'email', 'role', 'status', 'createdAt', 'updatedAt']) &&
+        d.keys().hasOnly(['uid', 'fullName', 'email', 'phone', 'role', 'status', 'createdAt', 'updatedAt']) &&
+        isValidId(d.uid) &&
+        isValidStr(d.fullName, 1, 120) &&
+        isValidStr(d.email, 3, 160) &&
+        isValidOptStr(d, 'phone', 20) &&
+        d.role in ['customer', 'farmer', 'delivery', 'admin'] &&
+        d.status in ['active', 'suspended'] &&
+        d.createdAt is timestamp &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidFarmerProfile(d) {
+      return d.keys().hasAll([
+          'userId', 'fullName', 'email', 'mobile', 'farmName', 'farmAddress',
+          'state', 'district', 'village', 'pinCode', 'farmType',
+          'verificationStatus', 'createdAt', 'updatedAt'
+        ]) &&
+        d.keys().hasOnly([
+          'userId', 'fullName', 'email', 'mobile', 'farmName', 'farmAddress',
+          'state', 'district', 'village', 'pinCode', 'farmType',
+          'documentName', 'documentUrl', 'verificationStatus', 'adminNote',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(d.userId) &&
+        isValidStr(d.fullName, 1, 120) &&
+        isValidStr(d.email, 3, 160) &&
+        isValidStr(d.mobile, 7, 20) &&
+        isValidStr(d.farmName, 2, 120) &&
+        isValidStr(d.farmAddress, 4, 300) &&
+        isValidStr(d.state, 2, 80) &&
+        isValidStr(d.district, 2, 80) &&
+        isValidStr(d.village, 1, 80) &&
+        d.pinCode is string && d.pinCode.matches('^[0-9]{6}$') &&
+        isValidStr(d.farmType, 2, 60) &&
+        isValidOptStr(d, 'documentName', 160) &&
+        isValidOptStr(d, 'documentUrl', 600) &&
+        isValidOptStr(d, 'adminNote', 300) &&
+        d.verificationStatus in ['pending', 'approved', 'rejected', 'suspended'] &&
+        d.createdAt is timestamp &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidStore(d) {
+      return d.keys().hasAll([
+          'sellerId', 'storeName', 'ownerName', 'state', 'district',
+          'farmType', 'approved', 'rating', 'productCount', 'createdAt', 'updatedAt'
+        ]) &&
+        d.keys().hasOnly([
+          'sellerId', 'storeName', 'ownerName', 'description', 'state', 'district',
+          'village', 'farmType', 'approved', 'rating', 'productCount', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(d.sellerId) &&
+        isValidStr(d.storeName, 2, 120) &&
+        isValidStr(d.ownerName, 1, 120) &&
+        isValidOptStr(d, 'description', 600) &&
+        isValidStr(d.state, 2, 80) &&
+        isValidStr(d.district, 2, 80) &&
+        isValidOptStr(d, 'village', 80) &&
+        isValidStr(d.farmType, 2, 60) &&
+        d.approved is bool &&
+        isNonNegNum(d.rating) && d.rating <= 5 &&
+        isNonNegNum(d.productCount) &&
+        d.createdAt is timestamp &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidCategory(d) {
+      return d.keys().hasAll(['name', 'slug', 'active', 'sortOrder']) &&
+        d.keys().hasOnly(['name', 'slug', 'description', 'imageUrl', 'subcategories', 'active', 'sortOrder']) &&
+        isValidStr(d.name, 2, 80) &&
+        isValidStr(d.slug, 2, 80) &&
+        isValidOptStr(d, 'description', 300) &&
+        isValidOptStr(d, 'imageUrl', 500) &&
+        (!('subcategories' in d) || isValidStringList(d, 'subcategories', 25)) &&
+        d.active is bool &&
+        isNonNegNum(d.sortOrder);
+    }
+
+    function isValidProduct(d) {
+      return d.keys().hasAll([
+          'sellerId', 'storeId', 'storeName', 'name', 'description',
+          'categoryId', 'categoryName', 'images', 'price', 'unit',
+          'stock', 'minOrderQty', 'maxOrderQty', 'organic', 'state',
+          'district', 'deliveryAvailable', 'status', 'rating',
+          'reviewCount', 'soldCount', 'createdAt', 'updatedAt'
+        ]) &&
+        d.keys().hasOnly([
+          'sellerId', 'storeId', 'storeName', 'name', 'description',
+          'categoryId', 'categoryName', 'images', 'price', 'mrp', 'unit',
+          'stock', 'minOrderQty', 'maxOrderQty', 'harvestDate', 'organic',
+          'state', 'district', 'deliveryAvailable', 'status', 'rating',
+          'reviewCount', 'soldCount', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(d.sellerId) &&
+        isValidId(d.storeId) &&
+        isValidStr(d.storeName, 2, 120) &&
+        isValidStr(d.name, 2, 140) &&
+        isValidStr(d.description, 4, 1500) &&
+        isValidStr(d.categoryId, 1, 80) &&
+        isValidStr(d.categoryName, 2, 80) &&
+        isValidStringList(d, 'images', 8) &&
+        isPosNum(d.price) && d.price <= 500000 &&
+        (!('mrp' in d) || (isNonNegNum(d.mrp) && d.mrp <= 500000)) &&
+        isValidStr(d.unit, 1, 30) &&
+        isNonNegNum(d.stock) && d.stock <= 1000000 &&
+        isPosNum(d.minOrderQty) &&
+        isPosNum(d.maxOrderQty) &&
+        d.maxOrderQty >= d.minOrderQty &&
+        isValidOptStr(d, 'harvestDate', 30) &&
+        d.organic is bool &&
+        isValidStr(d.state, 2, 80) &&
+        isValidStr(d.district, 2, 80) &&
+        d.deliveryAvailable is bool &&
+        d.status in ['active', 'draft', 'inactive'] &&
+        isNonNegNum(d.rating) && d.rating <= 5 &&
+        isNonNegNum(d.reviewCount) &&
+        isNonNegNum(d.soldCount) &&
+        d.createdAt is timestamp &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidCart(d) {
+      return d.keys().hasAll(['userId', 'items', 'updatedAt']) &&
+        d.keys().hasOnly(['userId', 'items', 'updatedAt']) &&
+        isValidId(d.userId) &&
+        isValidMapList(d, 'items', 50) &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidWishlist(d) {
+      return d.keys().hasAll(['userId', 'productIds', 'updatedAt']) &&
+        d.keys().hasOnly(['userId', 'productIds', 'updatedAt']) &&
+        isValidId(d.userId) &&
+        isValidStringList(d, 'productIds', 100) &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidAddress(d) {
+      return d.keys().hasAll(['userId', 'label', 'fullName', 'phone', 'line1', 'state', 'district', 'city', 'pinCode', 'isDefault', 'createdAt']) &&
+        d.keys().hasOnly(['userId', 'label', 'fullName', 'phone', 'line1', 'line2', 'state', 'district', 'city', 'pinCode', 'isDefault', 'createdAt']) &&
+        isValidId(d.userId) &&
+        isValidStr(d.label, 1, 40) &&
+        isValidStr(d.fullName, 1, 120) &&
+        isValidStr(d.phone, 7, 20) &&
+        isValidStr(d.line1, 3, 200) &&
+        isValidOptStr(d, 'line2', 200) &&
+        isValidStr(d.state, 2, 80) &&
+        isValidStr(d.district, 2, 80) &&
+        isValidStr(d.city, 1, 80) &&
+        d.pinCode is string && d.pinCode.matches('^[0-9]{6}$') &&
+        d.isDefault is bool &&
+        d.createdAt is timestamp;
+    }
+
+    function isValidOrder(d) {
+      return d.keys().hasAll([
+          'orderNumber', 'customerId', 'customerName', 'customerEmail',
+          'shippingAddress', 'subtotal', 'shippingFee', 'tax', 'discount',
+          'total', 'paymentMethod', 'paymentStatus', 'orderStatus',
+          'sellerOrderIds', 'itemCount', 'createdAt', 'updatedAt'
+        ]) &&
+        d.keys().hasOnly([
+          'orderNumber', 'customerId', 'customerName', 'customerEmail',
+          'shippingAddress', 'subtotal', 'shippingFee', 'tax', 'discount',
+          'total', 'couponCode', 'paymentMethod', 'paymentStatus',
+          'razorpayOrderId', 'razorpayPaymentId', 'orderStatus',
+          'deliveryStatus', 'assignedPartnerId', 'assignedPartnerName',
+          'assignedPartnerPhone', 'estimatedDeliveryDate',
+          'integrationStatus', 'integrationRequestId', 'integrationSyncedAt',
+          'integrationLastError',
+          'sellerOrderIds', 'itemCount', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidStr(d.orderNumber, 4, 40) &&
+        isValidId(d.customerId) &&
+        isValidStr(d.customerName, 1, 120) &&
+        isValidStr(d.customerEmail, 3, 160) &&
+        d.shippingAddress is map &&
+        isNonNegNum(d.subtotal) &&
+        isNonNegNum(d.shippingFee) &&
+        isNonNegNum(d.tax) &&
+        isNonNegNum(d.discount) &&
+        isNonNegNum(d.total) &&
+        isValidOptStr(d, 'couponCode', 40) &&
+        isValidOptStr(d, 'razorpayOrderId', 120) &&
+        isValidOptStr(d, 'razorpayPaymentId', 120) &&
+        d.paymentMethod in ['razorpay', 'cod'] &&
+        d.paymentStatus in ['pending', 'paid', 'failed', 'refunded'] &&
+        isValidStr(d.orderStatus, 2, 40) &&
+        (!('deliveryStatus' in d) || d.deliveryStatus in ['pending', 'accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered', 'cancelled']) &&
+        isValidOptStr(d, 'assignedPartnerId', 128) &&
+        isValidOptStr(d, 'assignedPartnerName', 120) &&
+        isValidOptStr(d, 'assignedPartnerPhone', 20) &&
+        isValidOptStr(d, 'estimatedDeliveryDate', 40) &&
+        (!('integrationStatus' in d) || d.integrationStatus in ['pending', 'synced', 'sync_failed', 'not_required']) &&
+        isValidOptStr(d, 'integrationRequestId', 128) &&
+        (!('integrationSyncedAt' in d) || d.integrationSyncedAt == null || d.integrationSyncedAt is timestamp) &&
+        isValidOptStr(d, 'integrationLastError', 240) &&
+        isValidStringList(d, 'sellerOrderIds', 30) &&
+        isPosNum(d.itemCount) &&
+        d.createdAt is timestamp &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidSellerOrder(d) {
+      return d.keys().hasAll([
+          'mainOrderId', 'sellerOrderNumber', 'customerId', 'customerName',
+          'sellerId', 'storeName', 'items', 'subtotal', 'commissionRate',
+          'commissionAmount', 'netFarmerAmount', 'status', 'shippingAddress',
+          'createdAt', 'updatedAt'
+        ]) &&
+        d.keys().hasOnly([
+          'mainOrderId', 'sellerOrderNumber', 'customerId', 'customerName',
+          'sellerId', 'storeName', 'items', 'subtotal', 'commissionRate',
+          'commissionAmount', 'netFarmerAmount', 'status',
+          'deliveryPartnerId', 'deliveryPartnerName', 'deliveryPartnerPhone',
+          'trackingCode', 'shippingAddress', 'cancellationReason', 'returnReason',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(d.mainOrderId) &&
+        isValidStr(d.sellerOrderNumber, 4, 50) &&
+        isValidId(d.customerId) &&
+        isValidStr(d.customerName, 1, 120) &&
+        isValidId(d.sellerId) &&
+        isValidStr(d.storeName, 2, 120) &&
+        isValidMapList(d, 'items', 40) &&
+        isNonNegNum(d.subtotal) &&
+        isNonNegNum(d.commissionRate) && d.commissionRate <= 50 &&
+        isNonNegNum(d.commissionAmount) &&
+        isNonNegNum(d.netFarmerAmount) &&
+        d.status in [
+          'Pending Payment', 'Confirmed', 'Processing', 'Ready for Pickup',
+          'Picked Up', 'In Transit', 'Out for Delivery', 'Delivered',
+          'Cancelled', 'Return Requested', 'Refunded'
+        ] &&
+        isValidOptStr(d, 'deliveryPartnerId', 128) &&
+        isValidOptStr(d, 'deliveryPartnerName', 120) &&
+        isValidOptStr(d, 'deliveryPartnerPhone', 20) &&
+        isValidOptStr(d, 'trackingCode', 60) &&
+        isValidOptStr(d, 'cancellationReason', 300) &&
+        isValidOptStr(d, 'returnReason', 300) &&
+        d.shippingAddress is map &&
+        d.createdAt is timestamp &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidPayment(d) {
+      return d.keys().hasAll(['orderId', 'customerId', 'provider', 'amount', 'currency', 'status', 'verifiedOnServer', 'createdAt']) &&
+        d.keys().hasOnly(['orderId', 'customerId', 'provider', 'providerOrderId', 'providerPaymentId', 'amount', 'currency', 'status', 'verifiedOnServer', 'createdAt']) &&
+        isValidId(d.orderId) &&
+        isValidId(d.customerId) &&
+        isValidStr(d.provider, 2, 30) &&
+        isValidOptStr(d, 'providerOrderId', 120) &&
+        isValidOptStr(d, 'providerPaymentId', 120) &&
+        isNonNegNum(d.amount) &&
+        isValidStr(d.currency, 3, 10) &&
+        d.status in ['pending', 'paid', 'failed', 'refunded'] &&
+        d.verifiedOnServer is bool &&
+        d.createdAt is timestamp;
+    }
+
+    function isValidCommission(d) {
+      return d.keys().hasAll(['mainOrderId', 'sellerOrderId', 'sellerId', 'grossAmount', 'ratePercent', 'commissionAmount', 'gatewayFee', 'netSettlement', 'status', 'createdAt']) &&
+        d.keys().hasOnly(['mainOrderId', 'sellerOrderId', 'sellerId', 'grossAmount', 'ratePercent', 'commissionAmount', 'gatewayFee', 'netSettlement', 'status', 'createdAt']) &&
+        isValidId(d.mainOrderId) &&
+        isValidId(d.sellerOrderId) &&
+        isValidId(d.sellerId) &&
+        isNonNegNum(d.grossAmount) &&
+        isNonNegNum(d.ratePercent) && d.ratePercent <= 50 &&
+        isNonNegNum(d.commissionAmount) &&
+        isNonNegNum(d.gatewayFee) &&
+        isNonNegNum(d.netSettlement) &&
+        d.status in ['accrued', 'settled', 'refunded'] &&
+        d.createdAt is timestamp;
+    }
+
+    function isValidPayout(d) {
+      return d.keys().hasAll(['sellerId', 'storeName', 'amount', 'period', 'method', 'status', 'createdAt', 'updatedAt']) &&
+        d.keys().hasOnly(['sellerId', 'storeName', 'amount', 'period', 'method', 'referenceId', 'status', 'note', 'createdAt', 'updatedAt']) &&
+        isValidId(d.sellerId) &&
+        isValidStr(d.storeName, 2, 120) &&
+        isPosNum(d.amount) &&
+        isValidStr(d.period, 2, 60) &&
+        isValidStr(d.method, 2, 40) &&
+        isValidOptStr(d, 'referenceId', 100) &&
+        isValidOptStr(d, 'note', 300) &&
+        d.status in ['pending', 'initiated', 'paid', 'failed'] &&
+        d.createdAt is timestamp &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidShipment(d) {
+      return d.keys().hasAll(['sellerOrderId', 'mainOrderId', 'sellerId', 'storeName', 'customerId', 'pickupLocation', 'deliveryAddress', 'status', 'trackingCode', 'history', 'createdAt', 'updatedAt']) &&
+        d.keys().hasOnly(['sellerOrderId', 'mainOrderId', 'sellerId', 'storeName', 'customerId', 'deliveryPartnerId', 'deliveryPartnerName', 'pickupLocation', 'deliveryAddress', 'status', 'trackingCode', 'history', 'createdAt', 'updatedAt']) &&
+        isValidId(d.sellerOrderId) &&
+        isValidId(d.mainOrderId) &&
+        isValidId(d.sellerId) &&
+        isValidStr(d.storeName, 2, 120) &&
+        isValidId(d.customerId) &&
+        isValidOptStr(d, 'deliveryPartnerId', 128) &&
+        isValidOptStr(d, 'deliveryPartnerName', 120) &&
+        isValidStr(d.pickupLocation, 2, 300) &&
+        d.deliveryAddress is map &&
+        isValidStr(d.status, 2, 40) &&
+        isValidStr(d.trackingCode, 3, 60) &&
+        isValidMapList(d, 'history', 30) &&
+        d.createdAt is timestamp &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidDeliveryPartner(d) {
+      return d.keys().hasAll(['userId', 'fullName', 'phone', 'vehicleType', 'state', 'district', 'verificationStatus', 'createdAt', 'updatedAt']) &&
+        d.keys().hasOnly(['userId', 'fullName', 'phone', 'vehicleType', 'state', 'district', 'verificationStatus', 'isAvailable', 'fcmTokens', 'createdAt', 'updatedAt']) &&
+        isValidId(d.userId) &&
+        isValidStr(d.fullName, 1, 120) &&
+        isValidStr(d.phone, 7, 20) &&
+        isValidStr(d.vehicleType, 2, 40) &&
+        isValidStr(d.state, 2, 80) &&
+        isValidStr(d.district, 2, 80) &&
+        d.verificationStatus in ['pending', 'approved', 'rejected', 'suspended'] &&
+        (!('isAvailable' in d) || d.isAvailable is bool) &&
+        (!('fcmTokens' in d) || isValidStringList(d, 'fcmTokens', 10)) &&
+        d.createdAt is timestamp &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidGeoPointMap(m) {
+      return m is map &&
+        m.keys().hasAll(['lat', 'lng']) &&
+        (m.lat is int || m.lat is float) && m.lat >= -90 && m.lat <= 90 &&
+        (m.lng is int || m.lng is float) && m.lng >= -180 && m.lng <= 180;
+    }
+
+    function isValidDeliveryRequest(d) {
+      return d.keys().hasAll([
+          'orderId', 'orderNumber', 'sellerOrderId', 'sellerOrderNumber',
+          'customerId', 'customerName', 'sellerId', 'storeName',
+          'pickupAddress', 'deliveryAddress', 'items', 'orderTotal',
+          'deliveryFee', 'paymentMethod', 'paymentStatus', 'assignedPartnerId',
+          'rejectedBy', 'status', 'trackingCode', 'createdAt', 'updatedAt'
+        ]) &&
+        d.keys().hasOnly([
+          'orderId', 'orderNumber', 'sellerOrderId', 'sellerOrderNumber',
+          'customerId', 'customerName', 'sellerId', 'storeName',
+          'pickupAddress', 'deliveryAddress', 'items', 'orderTotal',
+          'deliveryFee', 'distanceKm', 'paymentMethod', 'paymentStatus',
+          'assignedPartnerId', 'assignedPartnerName', 'assignedPartnerPhone',
+          'rejectedBy', 'status', 'liveLocation', 'estimatedDeliveryDate',
+          'trackingCode', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(d.orderId) &&
+        isValidStr(d.orderNumber, 4, 40) &&
+        isValidId(d.sellerOrderId) &&
+        isValidStr(d.sellerOrderNumber, 4, 50) &&
+        isValidId(d.customerId) &&
+        isValidStr(d.customerName, 1, 120) &&
+        isValidId(d.sellerId) &&
+        isValidStr(d.storeName, 2, 120) &&
+        d.pickupAddress is map &&
+        d.deliveryAddress is map &&
+        isValidMapList(d, 'items', 40) &&
+        isNonNegNum(d.orderTotal) &&
+        isNonNegNum(d.deliveryFee) &&
+        (!('distanceKm' in d) || d.distanceKm == null || isNonNegNum(d.distanceKm)) &&
+        d.paymentMethod in ['razorpay', 'cod'] &&
+        d.paymentStatus in ['pending', 'paid'] &&
+        (d.assignedPartnerId == null || isValidId(d.assignedPartnerId)) &&
+        (!('assignedPartnerName' in d) || d.assignedPartnerName == null || isValidStr(d.assignedPartnerName, 1, 120)) &&
+        (!('assignedPartnerPhone' in d) || d.assignedPartnerPhone == null || isValidStr(d.assignedPartnerPhone, 7, 20)) &&
+        isValidStringList(d, 'rejectedBy', 50) &&
+        d.status in ['pending', 'accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered', 'cancelled'] &&
+        (!('liveLocation' in d) || d.liveLocation == null || isValidGeoPointMap(d.liveLocation)) &&
+        isValidOptStr(d, 'estimatedDeliveryDate', 40) &&
+        isValidStr(d.trackingCode, 3, 60) &&
+        d.createdAt is timestamp &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidDeliveryAssignment(d) {
+      return d.keys().hasAll([
+          'requestId', 'orderId', 'sellerOrderId', 'partnerId', 'partnerName',
+          'partnerPhone', 'customerId', 'sellerId', 'storeName', 'deliveryFee',
+          'status', 'acceptedAt', 'updatedAt'
+        ]) &&
+        d.keys().hasOnly([
+          'requestId', 'orderId', 'sellerOrderId', 'partnerId', 'partnerName',
+          'partnerPhone', 'customerId', 'sellerId', 'storeName', 'deliveryFee',
+          'status', 'acceptedAt', 'completedAt', 'updatedAt'
+        ]) &&
+        isValidId(d.requestId) &&
+        isValidId(d.orderId) &&
+        isValidId(d.sellerOrderId) &&
+        isValidId(d.partnerId) &&
+        isValidStr(d.partnerName, 1, 120) &&
+        isValidStr(d.partnerPhone, 7, 20) &&
+        isValidId(d.customerId) &&
+        isValidId(d.sellerId) &&
+        isValidStr(d.storeName, 2, 120) &&
+        isNonNegNum(d.deliveryFee) &&
+        d.status in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered', 'cancelled'] &&
+        d.acceptedAt is timestamp &&
+        (!('completedAt' in d) || d.completedAt == null || d.completedAt is timestamp) &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidTrackingEvent(d) {
+      return d.keys().hasAll([
+          'orderId', 'sellerOrderId', 'requestId', 'customerId', 'sellerId',
+          'status', 'note', 'updatedBy', 'timestamp'
+        ]) &&
+        d.keys().hasOnly([
+          'orderId', 'sellerOrderId', 'requestId', 'customerId', 'sellerId',
+          'assignedPartnerId', 'status', 'note', 'updatedBy', 'location', 'timestamp'
+        ]) &&
+        isValidId(d.orderId) &&
+        isValidId(d.sellerOrderId) &&
+        isValidId(d.requestId) &&
+        isValidId(d.customerId) &&
+        isValidId(d.sellerId) &&
+        (!('assignedPartnerId' in d) || d.assignedPartnerId == null || isValidId(d.assignedPartnerId)) &&
+        d.status in ['order_placed', 'payment_confirmed', 'accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered', 'cancelled'] &&
+        isValidStr(d.note, 2, 260) &&
+        isValidId(d.updatedBy) &&
+        (!('location' in d) || d.location == null || isValidGeoPointMap(d.location)) &&
+        d.timestamp is timestamp;
+    }
+
+    function isValidReview(d) {
+      return d.keys().hasAll(['productId', 'customerId', 'customerName', 'rating', 'comment', 'verifiedPurchase', 'createdAt']) &&
+        d.keys().hasOnly(['productId', 'customerId', 'customerName', 'rating', 'comment', 'verifiedPurchase', 'createdAt']) &&
+        isValidId(d.productId) &&
+        isValidId(d.customerId) &&
+        isValidStr(d.customerName, 1, 120) &&
+        (d.rating is int || d.rating is float) && d.rating >= 1 && d.rating <= 5 &&
+        isValidStr(d.comment, 3, 800) &&
+        d.verifiedPurchase is bool &&
+        d.createdAt is timestamp;
+    }
+
+    function isValidCoupon(d) {
+      return d.keys().hasAll(['code', 'discountType', 'discountValue', 'minOrder', 'maxDiscount', 'active']) &&
+        d.keys().hasOnly(['code', 'discountType', 'discountValue', 'minOrder', 'maxDiscount', 'active', 'description']) &&
+        isValidStr(d.code, 2, 40) &&
+        d.discountType in ['percent', 'flat'] &&
+        isPosNum(d.discountValue) &&
+        isNonNegNum(d.minOrder) &&
+        isNonNegNum(d.maxDiscount) &&
+        isValidOptStr(d, 'description', 160) &&
+        d.active is bool;
+    }
+
+    function isValidNotification(d) {
+      return d.keys().hasAll(['userId', 'title', 'message', 'type', 'read', 'createdAt']) &&
+        d.keys().hasOnly([
+          'userId', 'title', 'message', 'type', 'read',
+          'orderId', 'deliveryRequestId', 'pickupLocation', 'deliveryLocation',
+          'deliveryFee', 'distanceKm', 'actionRequired', 'status', 'createdAt'
+        ]) &&
+        isValidId(d.userId) &&
+        isValidStr(d.title, 1, 120) &&
+        isValidStr(d.message, 1, 400) &&
+        isValidStr(d.type, 2, 40) &&
+        d.read is bool &&
+        isValidOptStr(d, 'orderId', 128) &&
+        isValidOptStr(d, 'deliveryRequestId', 128) &&
+        isValidOptStr(d, 'pickupLocation', 300) &&
+        isValidOptStr(d, 'deliveryLocation', 300) &&
+        (!('deliveryFee' in d) || d.deliveryFee == null || isNonNegNum(d.deliveryFee)) &&
+        (!('distanceKm' in d) || d.distanceKm == null || isNonNegNum(d.distanceKm)) &&
+        (!('actionRequired' in d) || d.actionRequired is bool) &&
+        (!('status' in d) || d.status in ['unread', 'read', 'accepted', 'rejected']) &&
+        d.createdAt is timestamp;
+    }
+
+    function isValidSupportTicket(d) {
+      return d.keys().hasAll(['userId', 'userName', 'subject', 'message', 'status', 'createdAt', 'updatedAt']) &&
+        d.keys().hasOnly(['userId', 'userName', 'subject', 'message', 'status', 'adminReply', 'createdAt', 'updatedAt']) &&
+        isValidId(d.userId) &&
+        isValidStr(d.userName, 1, 120) &&
+        isValidStr(d.subject, 3, 160) &&
+        isValidStr(d.message, 5, 1500) &&
+        isValidOptStr(d, 'adminReply', 1000) &&
+        d.status in ['open', 'in_progress', 'resolved'] &&
+        d.createdAt is timestamp &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidSettings(d) {
+      return d.keys().hasAll(['commissionRatePercent', 'codEnabled', 'freeShippingThreshold', 'defaultShippingFee', 'taxRatePercent', 'updatedAt']) &&
+        d.keys().hasOnly(['commissionRatePercent', 'codEnabled', 'freeShippingThreshold', 'defaultShippingFee', 'taxRatePercent', 'heroTitle', 'heroSubtitle', 'promoBanner', 'supportEmail', 'supportPhone', 'updatedAt']) &&
+        isNonNegNum(d.commissionRatePercent) && d.commissionRatePercent <= 50 &&
+        d.codEnabled is bool &&
+        isNonNegNum(d.freeShippingThreshold) &&
+        isNonNegNum(d.defaultShippingFee) &&
+        isNonNegNum(d.taxRatePercent) && d.taxRatePercent <= 40 &&
+        isValidOptStr(d, 'heroTitle', 120) &&
+        isValidOptStr(d, 'heroSubtitle', 240) &&
+        isValidOptStr(d, 'promoBanner', 160) &&
+        isValidOptStr(d, 'supportEmail', 160) &&
+        isValidOptStr(d, 'supportPhone', 30) &&
+        d.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(d) {
+      return d.keys().hasAll(['actorUid', 'actorEmail', 'action', 'entityType', 'entityId', 'summary', 'createdAt']) &&
+        d.keys().hasOnly(['actorUid', 'actorEmail', 'action', 'entityType', 'entityId', 'summary', 'createdAt']) &&
+        isValidId(d.actorUid) &&
+        isValidStr(d.actorEmail, 3, 160) &&
+        isValidStr(d.action, 2, 80) &&
+        isValidStr(d.entityType, 2, 60) &&
+        isValidId(d.entityId) &&
+        isValidStr(d.summary, 2, 400) &&
+        d.createdAt is timestamp;
+    }
+
+    // ------------------------------------------------------------------
+    // Collection Rules
+    // ------------------------------------------------------------------
+
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(adminUid) && isAdmin() && isValidAdminRecord(incoming());
+      allow update: if isValidId(adminUid) && isValidAdminRecord(incoming()) && isAdmin();
+      allow delete: if isValidId(adminUid) && isAdmin();
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && isVerified() && isValidUser(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().status == 'active' &&
+        (
+          (incoming().role in ['customer', 'farmer', 'delivery']) ||
+          (incoming().role == 'admin' && isAdmin())
+        );
+      allow update: if isValidId(userId) && isValidUser(incoming()) && (
+        isAdmin() ||
+        (
+          isOwner(userId) && isVerified() &&
+          incoming().uid == existing().uid &&
+          incoming().role == existing().role &&
+          incoming().status == existing().status &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'updatedAt'])
+        )
+      );
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    match /farmerProfiles/{farmerId} {
+      allow get: if isValidId(farmerId) && (isOwner(farmerId) || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+      allow create: if isValidId(farmerId) && isVerified() && isValidFarmerProfile(incoming()) &&
+        farmerId == request.auth.uid &&
+        incoming().userId == request.auth.uid &&
+        incoming().verificationStatus == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(farmerId) && isValidFarmerProfile(incoming()) && (
+        isAdmin() ||
+        (
+          isOwner(farmerId) && isVerified() &&
+          incoming().userId == existing().userId &&
+          incoming().verificationStatus == existing().verificationStatus &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'fullName', 'mobile', 'farmName', 'farmAddress',
+            'state', 'district', 'village', 'pinCode', 'farmType',
+            'documentName', 'documentUrl', 'updatedAt'
+          ])
+        )
+      );
+      allow delete: if isValidId(farmerId) && isAdmin();
+    }
+
+    match /stores/{storeId} {
+      allow get: if isValidId(storeId) && (existing().approved == true || isOwner(existing().sellerId) || isAdmin());
+      allow list: if existing().approved == true || isAdmin() || (isSignedIn() && existing().sellerId == request.auth.uid);
+      allow create: if isValidId(storeId) && isVerified() && isValidStore(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (incoming().sellerId == request.auth.uid && incoming().approved == false)
+        );
+      allow update: if isValidId(storeId) && isValidStore(incoming()) && (
+        isAdmin() ||
+        (
+          isOwner(existing().sellerId) && isVerified() &&
+          incoming().sellerId == existing().sellerId &&
+          incoming().approved == existing().approved &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'ownerName', 'description', 'state', 'district', 'village', 'farmType', 'productCount', 'updatedAt'])
+        )
+      );
+      allow delete: if isValidId(storeId) && isAdmin();
+    }
+
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId);
+      allow list: if true;
+      allow create: if isValidId(categoryId) && isAdmin() && isValidCategory(incoming());
+      allow update: if isValidId(categoryId) && isValidCategory(incoming()) && isAdmin();
+      allow delete: if isValidId(categoryId) && isAdmin();
+    }
+
+    match /products/{productId} {
+      allow get: if isValidId(productId) && (existing().status == 'active' || isOwner(existing().sellerId) || isAdmin());
+      allow list: if existing().status == 'active' || isAdmin() || (isSignedIn() && existing().sellerId == request.auth.uid);
+      allow create: if isValidId(productId) && isVerified() && isValidProduct(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            incoming().sellerId == request.auth.uid &&
+            incoming().rating == 0 &&
+            incoming().reviewCount == 0 &&
+            incoming().soldCount == 0 &&
+            (incoming().status == 'draft' || isApprovedFarmer())
+          )
+        );
+      allow update: if isValidId(productId) && isValidProduct(incoming()) && (
+        isAdmin() ||
+        (
+          isOwner(existing().sellerId) && isVerified() &&
+          incoming().sellerId == existing().sellerId &&
+          incoming().storeId == existing().storeId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (incoming().status != 'active' || isApprovedFarmer()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'description', 'categoryId', 'categoryName', 'images',
+            'price', 'mrp', 'unit', 'stock', 'minOrderQty', 'maxOrderQty',
+            'harvestDate', 'organic', 'state', 'district', 'deliveryAvailable',
+            'status', 'updatedAt'
+          ])
+        ) ||
+        (
+          isVerified() &&
+          incoming().stock < existing().stock &&
+          incoming().stock >= 0 &&
+          incoming().soldCount > existing().soldCount &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'soldCount', 'updatedAt'])
+        ) ||
+        (
+          isVerified() &&
+          incoming().reviewCount == existing().reviewCount + 1 &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['rating', 'reviewCount', 'updatedAt'])
+        )
+      );
+      allow delete: if isValidId(productId) && (isAdmin() || (isOwner(existing().sellerId) && isVerified()));
+    }
+
+    match /carts/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && isOwner(userId) && isValidCart(incoming()) &&
+        incoming().userId == request.auth.uid && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isValidCart(incoming()) && isOwner(userId) &&
+        incoming().userId == existing().userId && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['items', 'updatedAt']);
+      allow delete: if isValidId(userId) && isOwner(userId);
+    }
+
+    match /wishlists/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && isOwner(userId) && isValidWishlist(incoming()) &&
+        incoming().userId == request.auth.uid && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isValidWishlist(incoming()) && isOwner(userId) &&
+        incoming().userId == existing().userId && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['productIds', 'updatedAt']);
+      allow delete: if isValidId(userId) && isOwner(userId);
+    }
+
+    match /addresses/{addressId} {
+      allow get: if isValidId(addressId) && (isOwner(existing().userId) || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isValidId(addressId) && isVerified() && isValidAddress(incoming()) &&
+        incoming().userId == request.auth.uid && incoming().createdAt == request.time;
+      allow update: if isValidId(addressId) && isValidAddress(incoming()) && (
+        isAdmin() ||
+        (
+          isOwner(existing().userId) && isVerified() &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['label', 'fullName', 'phone', 'line1', 'line2', 'state', 'district', 'city', 'pinCode', 'isDefault'])
+        )
+      );
+      allow delete: if isValidId(addressId) && (isOwner(existing().userId) || isAdmin());
+    }
+
+    match /orders/{orderId} {
+      allow get: if isValidId(orderId) && (
+        isOwner(existing().customerId) ||
+        isAdmin() ||
+        ('assignedPartnerId' in existing() && isOwner(existing().assignedPartnerId))
+      );
+      allow list: if isSignedIn() && (
+        existing().customerId == request.auth.uid ||
+        isAdmin() ||
+        ('assignedPartnerId' in existing() && existing().assignedPartnerId == request.auth.uid)
+      );
+      allow create: if isValidId(orderId) && isActiveUser() && isValidOrder(incoming()) &&
+        incoming().customerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().orderStatus in ['Pending Payment', 'Confirmed'] &&
+        (
+          (incoming().paymentMethod == 'cod' && incoming().paymentStatus == 'pending') ||
+          (incoming().paymentMethod == 'razorpay' && incoming().paymentStatus in ['pending', 'paid'] && ('razorpayPaymentId' in incoming()))
+        );
+      allow update: if isValidId(orderId) && isValidOrder(incoming()) && (
+        isAdmin() ||
+        (
+          isOwner(existing().customerId) && isVerified() &&
+          incoming().customerId == existing().customerId &&
+          incoming().paymentStatus == existing().paymentStatus &&
+          incoming().total == existing().total &&
+          existing().orderStatus in ['Pending Payment', 'Confirmed'] &&
+          incoming().orderStatus == 'Cancelled' &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['orderStatus', 'updatedAt'])
+        ) ||
+        (
+          isApprovedDeliveryPartner() && isActiveUser() &&
+          (!('assignedPartnerId' in existing()) || existing().assignedPartnerId == '' || existing().assignedPartnerId == null) &&
+          incoming().assignedPartnerId == request.auth.uid &&
+          incoming().customerId == existing().customerId &&
+          incoming().total == existing().total &&
+          incoming().paymentStatus == existing().paymentStatus &&
+          incoming().deliveryStatus == 'accepted' &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['assignedPartnerId', 'assignedPartnerName', 'assignedPartnerPhone', 'deliveryStatus', 'updatedAt'])
+        ) ||
+        (
+          'assignedPartnerId' in existing() && isOwner(existing().assignedPartnerId) && isApprovedDeliveryPartner() && isActiveUser() &&
+          incoming().customerId == existing().customerId &&
+          incoming().total == existing().total &&
+          incoming().paymentStatus == existing().paymentStatus &&
+          incoming().assignedPartnerId == existing().assignedPartnerId &&
+          incoming().deliveryStatus in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered'] &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['deliveryStatus', 'orderStatus', 'updatedAt'])
+        )
+      );
+      allow delete: if isValidId(orderId) && isAdmin();
+    }
+
+    match /sellerOrders/{sellerOrderId} {
+      allow get: if isValidId(sellerOrderId) && (
+        isAdmin() ||
+        isOwner(existing().customerId) ||
+        isOwner(existing().sellerId) ||
+        ('deliveryPartnerId' in existing() && isOwner(existing().deliveryPartnerId))
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        existing().customerId == request.auth.uid ||
+        existing().sellerId == request.auth.uid ||
+        ('deliveryPartnerId' in existing() && existing().deliveryPartnerId == request.auth.uid)
+      );
+      allow create: if isValidId(sellerOrderId) && isVerified() && isValidSellerOrder(incoming()) &&
+        incoming().customerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(sellerOrderId) && isValidSellerOrder(incoming()) && (
+        isAdmin() ||
+        (
+          isOwner(existing().sellerId) && isApprovedFarmer() && isActiveUser() &&
+          existing().status != 'Refunded' &&
+          existing().status != 'Cancelled' &&
+          incoming().status in ['Confirmed', 'Processing', 'Ready for Pickup', 'Cancelled'] &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        ) ||
+        (
+          isApprovedDeliveryPartner() && isActiveUser() &&
+          (!('deliveryPartnerId' in existing()) || existing().deliveryPartnerId == '') &&
+          incoming().deliveryPartnerId == request.auth.uid &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['deliveryPartnerId', 'deliveryPartnerName', 'deliveryPartnerPhone', 'updatedAt'])
+        ) ||
+        (
+          'deliveryPartnerId' in existing() && isOwner(existing().deliveryPartnerId) && isApprovedDeliveryPartner() && isActiveUser() &&
+          existing().status != 'Refunded' &&
+          incoming().status in ['Confirmed', 'Ready for Pickup', 'Picked Up', 'In Transit', 'Out for Delivery', 'Delivered'] &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        ) ||
+        (
+          isOwner(existing().customerId) && isVerified() &&
+          (
+            (existing().status in ['Pending Payment', 'Confirmed'] && incoming().status == 'Cancelled') ||
+            (existing().status == 'Delivered' && incoming().status == 'Return Requested')
+          ) &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancellationReason', 'returnReason', 'updatedAt'])
+        )
+      );
+      allow delete: if isValidId(sellerOrderId) && isAdmin();
+    }
+
+    match /payments/{paymentId} {
+      allow get: if isValidId(paymentId) && (isOwner(existing().customerId) || isAdmin());
+      allow list: if isSignedIn() && (existing().customerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(paymentId) && isVerified() && isValidPayment(incoming()) &&
+        incoming().customerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        (isAdmin() || incoming().status in ['pending', 'paid']);
+      allow update: if isValidId(paymentId) && isValidPayment(incoming()) && isAdmin();
+      allow delete: if isValidId(paymentId) && isAdmin();
+    }
+
+    match /commissions/{commissionId} {
+      allow get: if isValidId(commissionId) && (isOwner(existing().sellerId) || isAdmin());
+      allow list: if isSignedIn() && (existing().sellerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(commissionId) && isVerified() && isValidCommission(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().status == 'accrued';
+      allow update: if isValidId(commissionId) && isValidCommission(incoming()) && isAdmin();
+      allow delete: if isValidId(commissionId) && isAdmin();
+    }
+
+    match /payouts/{payoutId} {
+      allow get: if isValidId(payoutId) && (isOwner(existing().sellerId) || isAdmin());
+      allow list: if isSignedIn() && (existing().sellerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(payoutId) && isAdmin() && isValidPayout(incoming()) &&
+        incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(payoutId) && isValidPayout(incoming()) && isAdmin();
+      allow delete: if isValidId(payoutId) && isAdmin();
+    }
+
+    match /shipments/{shipmentId} {
+      allow get: if isValidId(shipmentId) && (
+        isAdmin() ||
+        isOwner(existing().customerId) ||
+        isOwner(existing().sellerId) ||
+        ('deliveryPartnerId' in existing() && isOwner(existing().deliveryPartnerId))
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        existing().customerId == request.auth.uid ||
+        existing().sellerId == request.auth.uid ||
+        ('deliveryPartnerId' in existing() && existing().deliveryPartnerId == request.auth.uid)
+      );
+      allow create: if isValidId(shipmentId) && isVerified() && isValidShipment(incoming()) &&
+        incoming().customerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(shipmentId) && isValidShipment(incoming()) && (
+        isAdmin() ||
+        (
+          isApprovedDeliveryPartner() && isActiveUser() &&
+          (!('deliveryPartnerId' in existing()) || existing().deliveryPartnerId == '') &&
+          incoming().deliveryPartnerId == request.auth.uid &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['deliveryPartnerId', 'deliveryPartnerName', 'status', 'history', 'updatedAt'])
+        ) ||
+        (
+          'deliveryPartnerId' in existing() && isOwner(existing().deliveryPartnerId) && isApprovedDeliveryPartner() && isActiveUser() &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'history', 'updatedAt'])
+        ) ||
+        (
+          isOwner(existing().sellerId) && isApprovedFarmer() && isActiveUser() &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'history', 'updatedAt'])
+        )
+      );
+      allow delete: if isValidId(shipmentId) && isAdmin();
+    }
+
+    match /deliveryPartners/{partnerId} {
+      allow get: if isValidId(partnerId) && (isOwner(partnerId) || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+      allow create: if isValidId(partnerId) && isVerified() && isValidDeliveryPartner(incoming()) &&
+        partnerId == request.auth.uid &&
+        incoming().userId == request.auth.uid &&
+        incoming().verificationStatus == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(partnerId) && isValidDeliveryPartner(incoming()) && (
+        isAdmin() ||
+        (
+          isOwner(partnerId) && isVerified() &&
+          incoming().userId == existing().userId &&
+          incoming().verificationStatus == existing().verificationStatus &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'vehicleType', 'state', 'district', 'isAvailable', 'fcmTokens', 'updatedAt'])
+        )
+      );
+      allow delete: if isValidId(partnerId) && isAdmin();
+    }
+
+    match /deliveryRequests/{requestId} {
+      allow get: if isValidId(requestId) && (
+        isAdmin() ||
+        isOwner(existing().customerId) ||
+        isOwner(existing().sellerId) ||
+        (isApprovedDeliveryPartner() && existing().status == 'pending') ||
+        (existing().assignedPartnerId != null && isOwner(existing().assignedPartnerId))
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        existing().customerId == request.auth.uid ||
+        existing().sellerId == request.auth.uid ||
+        (existing().status == 'pending' && isApprovedDeliveryPartner()) ||
+        existing().assignedPartnerId == request.auth.uid
+      );
+      allow create: if isValidId(requestId) && isActiveUser() && isValidDeliveryRequest(incoming()) &&
+        incoming().customerId == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().assignedPartnerId == null &&
+        (incoming().paymentMethod == 'cod' || incoming().paymentStatus == 'paid') &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/orders/$(incoming().orderId));
+      allow update: if isValidId(requestId) && isValidDeliveryRequest(incoming()) && (
+        isAdmin() ||
+        (
+          isApprovedDeliveryPartner() && isActiveUser() &&
+          existing().status == 'pending' &&
+          existing().assignedPartnerId == null &&
+          incoming().status == 'accepted' &&
+          incoming().assignedPartnerId == request.auth.uid &&
+          incoming().orderId == existing().orderId &&
+          incoming().sellerOrderId == existing().sellerOrderId &&
+          incoming().customerId == existing().customerId &&
+          incoming().deliveryFee == existing().deliveryFee &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'assignedPartnerId', 'assignedPartnerName', 'assignedPartnerPhone', 'updatedAt']) &&
+          existsAfter(/databases/$(database)/documents/deliveryAssignments/$(requestId))
+        ) ||
+        (
+          isApprovedDeliveryPartner() && isActiveUser() &&
+          existing().status == 'pending' &&
+          existing().assignedPartnerId == null &&
+          incoming().status == 'pending' &&
+          incoming().assignedPartnerId == null &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['rejectedBy', 'updatedAt'])
+        ) ||
+        (
+          isApprovedDeliveryPartner() && isActiveUser() &&
+          existing().assignedPartnerId == request.auth.uid &&
+          incoming().assignedPartnerId == existing().assignedPartnerId &&
+          incoming().orderId == existing().orderId &&
+          incoming().customerId == existing().customerId &&
+          incoming().deliveryFee == existing().deliveryFee &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'liveLocation', 'updatedAt']) &&
+          (
+            incoming().status == existing().status ||
+            (existing().status == 'accepted' && incoming().status == 'pickup_confirmed') ||
+            (existing().status == 'pickup_confirmed' && incoming().status == 'picked_up') ||
+            (existing().status == 'picked_up' && incoming().status == 'out_for_delivery') ||
+            (existing().status == 'out_for_delivery' && incoming().status == 'delivered')
+          )
+        )
+      );
+      allow delete: if isValidId(requestId) && isAdmin();
+    }
+
+    match /deliveryAssignments/{assignmentId} {
+      allow get: if isValidId(assignmentId) && (
+        isAdmin() ||
+        isOwner(existing().partnerId) ||
+        isOwner(existing().customerId) ||
+        isOwner(existing().sellerId)
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        existing().partnerId == request.auth.uid ||
+        existing().customerId == request.auth.uid ||
+        existing().sellerId == request.auth.uid
+      );
+      allow create: if isValidId(assignmentId) && isApprovedDeliveryPartner() && isActiveUser() && isValidDeliveryAssignment(incoming()) &&
+        incoming().partnerId == request.auth.uid &&
+        incoming().requestId == assignmentId &&
+        incoming().status == 'accepted' &&
+        incoming().acceptedAt == request.time &&
+        incoming().updatedAt == request.time &&
+        getAfter(/databases/$(database)/documents/deliveryRequests/$(assignmentId)).data.assignedPartnerId == request.auth.uid;
+      allow update: if isValidId(assignmentId) && isValidDeliveryAssignment(incoming()) && (
+        isAdmin() ||
+        (
+          isOwner(existing().partnerId) && isApprovedDeliveryPartner() && isActiveUser() &&
+          incoming().partnerId == existing().partnerId &&
+          incoming().requestId == existing().requestId &&
+          incoming().orderId == existing().orderId &&
+          incoming().deliveryFee == existing().deliveryFee &&
+          incoming().acceptedAt == existing().acceptedAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'completedAt', 'updatedAt']) &&
+          incoming().status in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered']
+        )
+      );
+      allow delete: if isValidId(assignmentId) && isAdmin();
+    }
+
+    match /trackingEvents/{eventId} {
+      allow get: if isValidId(eventId) && (
+        isAdmin() ||
+        isOwner(existing().customerId) ||
+        isOwner(existing().sellerId) ||
+        ('assignedPartnerId' in existing() && existing().assignedPartnerId != null && isOwner(existing().assignedPartnerId)) ||
+        isOwner(existing().updatedBy)
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        existing().customerId == request.auth.uid ||
+        existing().sellerId == request.auth.uid ||
+        ('assignedPartnerId' in existing() && existing().assignedPartnerId == request.auth.uid) ||
+        existing().updatedBy == request.auth.uid
+      );
+      allow create: if isValidId(eventId) && isVerified() && isValidTrackingEvent(incoming()) &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().timestamp == request.time &&
+        (
+          isAdmin() ||
+          (incoming().customerId == request.auth.uid && incoming().status in ['order_placed', 'payment_confirmed']) ||
+          (isApprovedDeliveryPartner() && incoming().assignedPartnerId == request.auth.uid && incoming().status in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered'])
+        );
+      allow update: if isValidId(eventId) && false;
+      allow delete: if isValidId(eventId) && false;
+    }
+
+    match /reviews/{reviewId} {
+      allow get: if isValidId(reviewId);
+      allow list: if true;
+      allow create: if isValidId(reviewId) && isVerified() && isValidReview(incoming()) &&
+        incoming().customerId == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(reviewId) && isValidReview(incoming()) && (
+        isAdmin() ||
+        (isOwner(existing().customerId) && isVerified() &&
+          incoming().customerId == existing().customerId &&
+          incoming().productId == existing().productId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['rating', 'comment']))
+      );
+      allow delete: if isValidId(reviewId) && (isAdmin() || isOwner(existing().customerId));
+    }
+
+    match /coupons/{couponId} {
+      allow get: if isValidId(couponId);
+      allow list: if existing().active == true || isAdmin();
+      allow create: if isValidId(couponId) && isAdmin() && isValidCoupon(incoming());
+      allow update: if isValidId(couponId) && isValidCoupon(incoming()) && isAdmin();
+      allow delete: if isValidId(couponId) && isAdmin();
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && (isOwner(existing().userId) || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isValidId(notificationId) && isVerified() && isValidNotification(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(notificationId) && isValidNotification(incoming()) && (
+        isAdmin() ||
+        (isOwner(existing().userId) && incoming().diff(existing()).affectedKeys().hasOnly(['read', 'status']))
+      );
+      allow delete: if isValidId(notificationId) && (isOwner(existing().userId) || isAdmin());
+    }
+
+    match /supportTickets/{ticketId} {
+      allow get: if isValidId(ticketId) && (isOwner(existing().userId) || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isValidId(ticketId) && isVerified() && isValidSupportTicket(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'open' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(ticketId) && isValidSupportTicket(incoming()) && isAdmin();
+      allow delete: if isValidId(ticketId) && isAdmin();
+    }
+
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && (settingId == 'marketplace' || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(settingId) && isAdmin() && isValidSettings(incoming());
+      allow update: if isValidId(settingId) && isValidSettings(incoming()) && isAdmin();
+      allow delete: if isValidId(settingId) && isAdmin();
+    }
+
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(logId) && isAdmin() && isValidAuditLog(incoming()) &&
+        incoming().actorUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(logId) && false;
+      allow delete: if isValidId(logId) && false;
+    }
+  }
+}

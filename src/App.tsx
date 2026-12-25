@@ -1,0 +1,230 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AnimatePresence, MotionConfig, motion } from 'framer-motion';
+import { Loader2, ShieldCheck } from 'lucide-react';
+import { AiAssistantDrawer } from './components/AiAssistantDrawer';
+import { CartDrawer } from './components/CartDrawer';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { Footer } from './components/Footer';
+import { Navbar } from './components/Navbar';
+import { ToastStack } from './components/ToastStack';
+import { AuthProvider, useAuth } from './context/AuthContext';
+import { MarketplaceProvider, useMarketplace } from './context/MarketplaceContext';
+import { AdminDashboard } from './pages/AdminDashboard';
+import { CatalogPage } from './pages/CatalogPage';
+import { CheckoutPage } from './pages/CheckoutPage';
+import { CustomerDashboard } from './pages/CustomerDashboard';
+import { DeliveryDashboard } from './pages/DeliveryDashboard';
+import { FarmerDashboard } from './pages/FarmerDashboard';
+import { HomePage } from './pages/HomePage';
+import { LoginPage } from './pages/LoginPage';
+import { ProductDetailPage } from './pages/ProductDetailPage';
+import { RegisterPage } from './pages/RegisterPage';
+import { StorePage } from './pages/StorePage';
+import {
+  getDashboardRouteForRole,
+  pathToRoute,
+  routeToPath,
+  type AppRoute,
+  type UserRole,
+} from './types';
+
+const PROTECTED_PAGES = new Set<UserRole>(['admin', 'farmer', 'customer', 'delivery']);
+
+function AuthGateScreen({ message }: { message: string }) {
+  return (
+    <main className="min-h-[calc(100vh-180px)] flex items-center justify-center px-4 bg-canvas-50">
+      <div className="flex flex-col items-center gap-4 text-center max-w-sm">
+        <div className="w-12 h-12 rounded-xl bg-forest-900 text-white flex items-center justify-center">
+          <ShieldCheck className="w-6 h-6 text-harvest-400" />
+        </div>
+        <div className="flex items-center gap-2 text-sm font-semibold text-charcoal-900">
+          <Loader2 className="w-4 h-4 animate-spin text-forest-900" />
+          <span>{message}</span>
+        </div>
+        <p className="text-xs text-charcoal-500">
+          Checking your authentication session and authorized role with AgriMart.
+        </p>
+      </div>
+    </main>
+  );
+}
+
+function AgriMartShell() {
+  const { firebaseUser, role, authReady, roleLoading, authIssue } = useAuth();
+  const { pushToast } = useMarketplace();
+  const [route, setRoute] = useState<AppRoute>(() =>
+    pathToRoute(window.location.pathname, window.location.search)
+  );
+  const lastRedirectNoticeRef = useRef<string | null>(null);
+
+  const navigate = useCallback((next: AppRoute, replace = false) => {
+    const targetPath = routeToPath(next);
+    const currentPath = `${window.location.pathname}${window.location.search}`;
+    if (targetPath !== currentPath) {
+      if (replace) {
+        window.history.replaceState({}, '', targetPath);
+      } else {
+        window.history.pushState({}, '', targetPath);
+      }
+    }
+    setRoute(next);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setRoute(pathToRoute(window.location.pathname, window.location.search));
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const isProtectedDashboard = PROTECTED_PAGES.has(route.page as UserRole);
+  const isCheckingAuth = !authReady || roleLoading;
+
+  useEffect(() => {
+    if (isCheckingAuth) return;
+
+    if (isProtectedDashboard) {
+      const requiredRole = route.page as UserRole;
+
+      if (!firebaseUser || !role || authIssue !== null) {
+        const notice =
+          authIssue === 'suspended'
+            ? 'Your account is suspended. Please contact AgriMart support.'
+            : authIssue === 'missing_profile'
+              ? 'Your AgriMart user profile was not found. Please register or contact support.'
+              : authIssue === 'email_unverified'
+                ? 'Please verify your email address before accessing your dashboard.'
+                : 'Please sign in to access your AgriMart dashboard.';
+        if (lastRedirectNoticeRef.current !== `${route.page}:${notice}`) {
+          lastRedirectNoticeRef.current = `${route.page}:${notice}`;
+        }
+        navigate({ page: 'login', redirectNotice: notice }, true);
+        return;
+      }
+
+      if (role !== requiredRole) {
+        const noticeKey = `mismatch:${role}:${requiredRole}`;
+        if (lastRedirectNoticeRef.current !== noticeKey) {
+          lastRedirectNoticeRef.current = noticeKey;
+          pushToast('Access restricted. Redirected to your authorized dashboard.', 'error');
+        }
+        navigate(getDashboardRouteForRole(role), true);
+        return;
+      }
+
+      lastRedirectNoticeRef.current = null;
+      return;
+    }
+
+    if (route.page === 'login' && firebaseUser && role && !authIssue) {
+      navigate(getDashboardRouteForRole(role), true);
+    }
+  }, [isCheckingAuth, isProtectedDashboard, route.page, firebaseUser, role, authIssue, navigate, pushToast]);
+
+  const renderPage = () => {
+    if (isCheckingAuth && (isProtectedDashboard || route.page === 'login')) {
+      return <AuthGateScreen message="Verifying access permissions..." />;
+    }
+
+    // Never flash unauthorized dashboard content while redirect effect runs
+    if (isProtectedDashboard) {
+      const requiredRole = route.page as UserRole;
+      if (!firebaseUser || !role || authIssue !== null || role !== requiredRole) {
+        return <AuthGateScreen message="Redirecting to your authorized page..." />;
+      }
+    }
+
+    if (route.page === 'login' && firebaseUser && role && !authIssue) {
+      return <AuthGateScreen message="Opening your dashboard..." />;
+    }
+
+    switch (route.page) {
+      case 'home':
+        return <HomePage navigate={navigate} />;
+      case 'catalog':
+        return (
+          <CatalogPage
+            key={`${route.categoryId || ''}-${route.query || ''}-${route.state || ''}`}
+            route={route}
+            navigate={navigate}
+          />
+        );
+      case 'product':
+        return <ProductDetailPage productId={route.productId} navigate={navigate} />;
+      case 'store':
+        return <StorePage storeId={route.storeId} navigate={navigate} />;
+      case 'checkout':
+        return <CheckoutPage navigate={navigate} />;
+      case 'login':
+        return <LoginPage redirectNotice={route.redirectNotice} navigate={navigate} />;
+      case 'register':
+        return (
+          <RegisterPage
+            key={route.roleType || 'customer'}
+            initialRole={route.roleType}
+            navigate={navigate}
+          />
+        );
+      case 'customer':
+        return <CustomerDashboard key={route.tab || 'orders'} initialTab={route.tab} navigate={navigate} />;
+      case 'farmer':
+        return <FarmerDashboard key={route.tab || 'overview'} initialTab={route.tab} navigate={navigate} />;
+      case 'delivery':
+        return <DeliveryDashboard key={route.tab || 'requests'} initialTab={route.tab} navigate={navigate} />;
+      case 'admin':
+        return <AdminDashboard key={route.tab || 'overview'} initialTab={route.tab} navigate={navigate} />;
+      default:
+        return <HomePage navigate={navigate} />;
+    }
+  };
+
+  const transitionKey = `${route.page}-${'productId' in route ? route.productId : ''}-${'storeId' in route ? route.storeId : ''}`;
+
+  return (
+    <div
+      className={`min-h-screen flex flex-col text-charcoal-900 ${
+        isProtectedDashboard ? 'bg-earth-50' : 'bg-white'
+      }`}
+    >
+      <Navbar route={route} navigate={navigate} />
+      <div className="flex-1">
+        <AnimatePresence mode="wait">
+          <motion.div
+            key={transitionKey}
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+          >
+            {renderPage()}
+          </motion.div>
+        </AnimatePresence>
+      </div>
+      <Footer navigate={navigate} />
+      <CartDrawer
+        onCheckout={() => navigate({ page: 'checkout' })}
+        onBrowse={() => navigate({ page: 'catalog' })}
+      />
+      <AiAssistantDrawer
+        onOpenProduct={(productId) => navigate({ page: 'product', productId })}
+      />
+      <ToastStack />
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <MotionConfig reducedMotion="user">
+      <ErrorBoundary>
+        <AuthProvider>
+          <MarketplaceProvider>
+            <AgriMartShell />
+          </MarketplaceProvider>
+        </AuthProvider>
+      </ErrorBoundary>
+    </MotionConfig>
+  );
+}

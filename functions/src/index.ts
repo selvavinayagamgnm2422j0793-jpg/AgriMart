@@ -1,0 +1,758 @@
+import { FieldValue } from 'firebase-admin/firestore';
+import { logger } from 'firebase-functions';
+import { onDocumentCreated, onDocumentWritten } from 'firebase-functions/v2/firestore';
+import { HttpsError, onCall } from 'firebase-functions/v2/https';
+import { z } from 'zod';
+import {
+  makeDeterministicId,
+  requireApprovedDeliveryPartner,
+  verifyCallerRole,
+} from './auth';
+import {
+  ALLOWED_ORIGINS_CSV,
+  DATABASE_ID,
+  DELIVERY_STATUS_LABELS,
+  DELIVERY_TO_ORDER_STATUS,
+  ENFORCE_APP_CHECK,
+  REGION,
+  WORKFLOW_NEXT,
+} from './config';
+import { db, messaging } from './firebase';
+
+const callableOptions = {
+  region: REGION,
+  cors: true, // Origins also documented in ALLOWED_ORIGINS_CSV; ID token + App Check enforced in handler
+};
+
+// Keep reference used for deploy-time parameter visibility
+void ALLOWED_ORIGINS_CSV;
+
+function assertAppCheckIfEnabled(request: { app?: unknown }): void {
+  if (ENFORCE_APP_CHECK.value() && !request.app) {
+    throw new HttpsError('failed-precondition', 'Firebase App Check verification is required.');
+  }
+}
+
+// ---- Zod Validation Schemas ----
+const AcceptSchema = z.object({
+  requestId: z.string().min(4).max(140),
+});
+
+const RejectSchema = z.object({
+  requestId: z.string().min(4).max(140),
+  reason: z.string().max(240).optional(),
+});
+
+const UpdateStatusSchema = z.object({
+  requestId: z.string().min(4).max(140),
+  nextStatus: z.enum([
+    'pickup_confirmed',
+    'picked_up',
+    'out_for_delivery',
+    'delivered',
+  ]),
+  note: z.string().max(260).optional(),
+  location: z
+    .object({
+      lat: z.number().min(-90).max(90),
+      lng: z.number().min(-180).max(180),
+    })
+    .optional(),
+});
+
+const TrackingSchema = z.object({
+  orderId: z.string().min(4).max(140),
+});
+
+/**
+ * 1. onOrderPaidCreateDeliveryRequest (2nd Gen Firestore Trigger)
+ * Automatically and idempotently ensures a `deliveryRequests` document exists
+ * for every split `sellerOrder` when an order is created with COD or transitions
+ * to `paymentStatus === 'paid'`. Never creates requests for failed/cancelled payments.
+ */
+export const onOrderPaidCreateDeliveryRequest = onDocumentWritten(
+  {
+    region: REGION,
+    database: DATABASE_ID,
+    document: 'orders/{orderId}',
+  },
+  async (event) => {
+    const afterSnap = event.data?.after;
+    if (!afterSnap || !afterSnap.exists) return;
+
+    const orderId = event.params.orderId;
+    const order = afterSnap.data() as Record<string, unknown>;
+    const paymentMethod = String(order.paymentMethod || '');
+    const paymentStatus = String(order.paymentStatus || '');
+    const isEligible = paymentMethod === 'cod' || paymentStatus === 'paid';
+
+    if (!isEligible) return;
+
+    // Avoid infinite loops: if already synced with a deliveryRequestId, stop immediately
+    if (order.integrationStatus === 'synced' && order.integrationRequestId) {
+      return;
+    }
+
+    const sellerOrdersSnap = await db
+      .collection('sellerOrders')
+      .where('mainOrderId', '==', orderId)
+      .get();
+
+    if (sellerOrdersSnap.empty) {
+      logger.warn('order_paid_no_seller_orders', { orderId });
+      return;
+    }
+
+    const shippingFee = Number(order.shippingFee || 0);
+    const perStoreFee = Number((shippingFee / sellerOrdersSnap.size).toFixed(2));
+    const orderNumber = String(order.orderNumber || orderId);
+    const customerId = String(order.customerId || '');
+    const customerName = String(order.customerName || 'Customer').slice(0, 120);
+    const shippingAddress = (order.shippingAddress || {}) as Record<string, unknown>;
+
+    const createdRequestIds: string[] = [];
+
+    for (const soDoc of sellerOrdersSnap.docs) {
+      const sellerOrderId = soDoc.id;
+      const so = soDoc.data() as Record<string, unknown>;
+      const sellerId = String(so.sellerId || '');
+      const sellerOrderNumber = String(so.sellerOrderNumber || sellerOrderId);
+      const storeName = String(so.storeName || 'Farm Store').slice(0, 120);
+
+      // Check if main website already created a deliveryRequest for this sellerOrder
+      const existingQuery = await db
+        .collection('deliveryRequests')
+        .where('sellerOrderId', '==', sellerOrderId)
+        .limit(1)
+        .get();
+
+      if (!existingQuery.empty) {
+        createdRequestIds.push(existingQuery.docs[0].id);
+        continue;
+      }
+
+      // Deterministic ID prevents duplicates across retries
+      const reqId = makeDeterministicId('dreq', `${orderId}:${sellerOrderId}`);
+      let pickupDistrict = '';
+      let pickupState = '';
+      let pickupLine = storeName;
+
+      if (sellerId) {
+        const storeSnap = await db.collection('stores').doc(sellerId).get();
+        if (storeSnap.exists) {
+          const store = storeSnap.data() as Record<string, unknown>;
+          pickupDistrict = String(store.district || '');
+          pickupState = String(store.state || '');
+          pickupLine =
+            [store.village, pickupDistrict, pickupState]
+              .filter((v) => typeof v === 'string' && v.trim().length > 0)
+              .join(', ') || storeName;
+        }
+      }
+
+      const batch = db.batch();
+      batch.set(db.collection('deliveryRequests').doc(reqId), {
+        orderId,
+        orderNumber,
+        sellerOrderId,
+        sellerOrderNumber,
+        customerId,
+        customerName,
+        sellerId,
+        storeName,
+        pickupAddress: {
+          storeName,
+          district: pickupDistrict,
+          state: pickupState,
+          line1: pickupLine,
+        },
+        deliveryAddress: shippingAddress,
+        items: Array.isArray(so.items) ? so.items : [],
+        orderTotal: Number(so.subtotal || 0),
+        deliveryFee: perStoreFee,
+        paymentMethod,
+        paymentStatus,
+        assignedPartnerId: null,
+        rejectedBy: [],
+        status: 'pending',
+        trackingCode: String(so.trackingCode || `TRK-${sellerOrderNumber}`),
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+
+      batch.set(
+        db.collection('trackingEvents').doc(makeDeterministicId('trk', `${reqId}:order_placed`)),
+        {
+          orderId,
+          sellerOrderId,
+          requestId: reqId,
+          customerId,
+          sellerId,
+          assignedPartnerId: null,
+          status: 'order_placed',
+          note: `Order ${sellerOrderNumber} placed with ${storeName}.`,
+          updatedBy: 'system',
+          location: null,
+          timestamp: FieldValue.serverTimestamp(),
+        }
+      );
+
+      if (paymentStatus === 'paid') {
+        batch.set(
+          db.collection('trackingEvents').doc(makeDeterministicId('trk', `${reqId}:payment_confirmed`)),
+          {
+            orderId,
+            sellerOrderId,
+            requestId: reqId,
+            customerId,
+            sellerId,
+            assignedPartnerId: null,
+            status: 'payment_confirmed',
+            note: 'Payment verified on server.',
+            updatedBy: 'system',
+            location: null,
+            timestamp: FieldValue.serverTimestamp(),
+          }
+        );
+      }
+
+      await batch.commit();
+      createdRequestIds.push(reqId);
+    }
+
+    if (createdRequestIds.length > 0) {
+      await afterSnap.ref.update({
+        integrationStatus: 'synced',
+        integrationRequestId: createdRequestIds[0],
+        integrationSyncedAt: FieldValue.serverTimestamp(),
+        integrationLastError: FieldValue.delete(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+  }
+);
+
+/**
+ * 2. acceptDeliveryRequest (2nd Gen Callable)
+ * Atomic Firestore transaction ensuring ONLY ONE approved & available partner
+ * can accept any pending delivery request.
+ */
+export const acceptDeliveryRequest = onCall(callableOptions, async (request) => {
+  assertAppCheckIfEnabled(request);
+  if (!request.auth) {
+    throw new HttpsError('unauthenticated', 'Please sign in first.');
+  }
+
+  const parsed = AcceptSchema.safeParse(request.data);
+  if (!parsed.success) {
+    throw new HttpsError('invalid-argument', 'A valid requestId is required.');
+  }
+
+  const partner = await requireApprovedDeliveryPartner(request.auth.uid);
+  if (!partner.isAvailable) {
+    throw new HttpsError('failed-precondition', 'Turn on availability before accepting deliveries.');
+  }
+
+  const { requestId } = parsed.data;
+  const reqRef = db.collection('deliveryRequests').doc(requestId);
+  const assignRef = db.collection('deliveryAssignments').doc(requestId);
+
+  const result = await db.runTransaction(async (tx) => {
+    const [reqSnap, assignSnap] = await Promise.all([tx.get(reqRef), tx.get(assignRef)]);
+    if (!reqSnap.exists) {
+      throw new HttpsError('not-found', 'Delivery request not found.');
+    }
+
+    const req = reqSnap.data() as Record<string, unknown>;
+    if (req.status !== 'pending' || req.assignedPartnerId !== null || assignSnap.exists) {
+      throw new HttpsError('already-exists', 'This delivery request has already been accepted by another partner.');
+    }
+
+    const rejected = Array.isArray(req.rejectedBy) ? req.rejectedBy : [];
+    if (rejected.includes(partner.userId)) {
+      throw new HttpsError('failed-precondition', 'You previously declined this delivery request.');
+    }
+
+    const orderId = String(req.orderId || '');
+    const sellerOrderId = String(req.sellerOrderId || '');
+    const customerId = String(req.customerId || '');
+    const sellerId = String(req.sellerId || '');
+    const storeName = String(req.storeName || '');
+    const deliveryFee = Number(req.deliveryFee || 0);
+
+    const orderRef = db.collection('orders').doc(orderId);
+    const sellerOrderRef = db.collection('sellerOrders').doc(sellerOrderId);
+    const [orderSnap, sellerOrderSnap] = await Promise.all([
+      tx.get(orderRef),
+      tx.get(sellerOrderRef),
+    ]);
+
+    tx.update(reqRef, {
+      status: 'accepted',
+      assignedPartnerId: partner.userId,
+      assignedPartnerName: partner.fullName,
+      assignedPartnerPhone: partner.phone,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    tx.set(assignRef, {
+      requestId,
+      orderId,
+      sellerOrderId,
+      partnerId: partner.userId,
+      partnerName: partner.fullName,
+      partnerPhone: partner.phone,
+      customerId,
+      sellerId,
+      storeName,
+      deliveryFee,
+      status: 'accepted',
+      acceptedAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    if (orderSnap.exists && !orderSnap.data()?.assignedPartnerId) {
+      tx.update(orderRef, {
+        assignedPartnerId: partner.userId,
+        assignedPartnerName: partner.fullName,
+        assignedPartnerPhone: partner.phone,
+        deliveryStatus: 'accepted',
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+
+    if (sellerOrderSnap.exists) {
+      tx.update(sellerOrderRef, {
+        deliveryPartnerId: partner.userId,
+        deliveryPartnerName: partner.fullName,
+        deliveryPartnerPhone: partner.phone,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+
+    const eventRef = db
+      .collection('trackingEvents')
+      .doc(makeDeterministicId('trk', `${requestId}:accepted:${partner.userId}`));
+    tx.set(eventRef, {
+      orderId,
+      sellerOrderId,
+      requestId,
+      customerId,
+      sellerId,
+      assignedPartnerId: partner.userId,
+      status: 'accepted',
+      note: `${partner.fullName} accepted your delivery request.`,
+      updatedBy: partner.userId,
+      location: null,
+      timestamp: FieldValue.serverTimestamp(),
+    });
+
+    return { ok: true, requestId, orderId, sellerOrderId, status: 'accepted' };
+  });
+
+  return result;
+});
+
+/**
+ * 3. rejectDeliveryRequest (2nd Gen Callable)
+ * Declines a pending request for the current approved partner only, leaving it
+ * open for all other eligible partners.
+ */
+export const rejectDeliveryRequest = onCall(callableOptions, async (request) => {
+  assertAppCheckIfEnabled(request);
+  if (!request.auth) {
+    throw new HttpsError('unauthenticated', 'Please sign in first.');
+  }
+
+  const parsed = RejectSchema.safeParse(request.data);
+  if (!parsed.success) {
+    throw new HttpsError('invalid-argument', 'A valid requestId is required.');
+  }
+
+  const partner = await requireApprovedDeliveryPartner(request.auth.uid);
+  const { requestId } = parsed.data;
+  const reqRef = db.collection('deliveryRequests').doc(requestId);
+
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(reqRef);
+    if (!snap.exists) {
+      throw new HttpsError('not-found', 'Delivery request not found.');
+    }
+    const data = snap.data() as Record<string, unknown>;
+    if (data.status !== 'pending' || data.assignedPartnerId !== null) {
+      throw new HttpsError('failed-precondition', 'Only pending requests can be declined.');
+    }
+    tx.update(reqRef, {
+      rejectedBy: FieldValue.arrayUnion(partner.userId),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+  });
+
+  return { ok: true, requestId, rejected: true };
+});
+
+/**
+ * 4. updateDeliveryStatus (2nd Gen Callable)
+ * Strictly validates that the caller is the assigned approved partner AND that
+ * `nextStatus` is the exact next step in the delivery workflow.
+ */
+export const updateDeliveryStatus = onCall(callableOptions, async (request) => {
+  assertAppCheckIfEnabled(request);
+  if (!request.auth) {
+    throw new HttpsError('unauthenticated', 'Please sign in first.');
+  }
+
+  const parsed = UpdateStatusSchema.safeParse(request.data);
+  if (!parsed.success) {
+    throw new HttpsError('invalid-argument', 'Invalid status update payload.');
+  }
+
+  const partner = await requireApprovedDeliveryPartner(request.auth.uid);
+  const { requestId, nextStatus, note, location } = parsed.data;
+
+  const reqRef = db.collection('deliveryRequests').doc(requestId);
+  const assignRef = db.collection('deliveryAssignments').doc(requestId);
+  const nowIso = new Date().toISOString();
+  const validLocation = location
+    ? {
+        lat: Number(location.lat.toFixed(6)),
+        lng: Number(location.lng.toFixed(6)),
+        updatedAt: nowIso,
+      }
+    : null;
+
+  const updated = await db.runTransaction(async (tx) => {
+    const reqSnap = await tx.get(reqRef);
+    if (!reqSnap.exists) {
+      throw new HttpsError('not-found', 'Delivery request not found.');
+    }
+
+    const req = reqSnap.data() as Record<string, unknown>;
+    if (req.assignedPartnerId !== partner.userId) {
+      throw new HttpsError(
+        'permission-denied',
+        'Only the assigned delivery partner can update this delivery.'
+      );
+    }
+
+    const currentStatus = String(req.status || 'pending');
+    if (WORKFLOW_NEXT[currentStatus] !== nextStatus) {
+      throw new HttpsError(
+        'failed-precondition',
+        `Invalid status transition from "${currentStatus}" to "${nextStatus}".`
+      );
+    }
+
+    const orderId = String(req.orderId || '');
+    const sellerOrderId = String(req.sellerOrderId || '');
+    const customerId = String(req.customerId || '');
+    const sellerId = String(req.sellerId || '');
+    const mappedOrderStatus = DELIVERY_TO_ORDER_STATUS[nextStatus] || 'Confirmed';
+    const noteText = (
+      note ||
+      `Updated to ${DELIVERY_STATUS_LABELS[nextStatus] || nextStatus} by ${partner.fullName}.`
+    ).slice(0, 260);
+
+    const orderRef = db.collection('orders').doc(orderId);
+    const sellerOrderRef = db.collection('sellerOrders').doc(sellerOrderId);
+    const [orderSnap, sellerOrderSnap] = await Promise.all([
+      tx.get(orderRef),
+      tx.get(sellerOrderRef),
+    ]);
+
+    tx.update(reqRef, {
+      status: nextStatus,
+      ...(validLocation ? { liveLocation: validLocation } : {}),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    tx.set(
+      assignRef,
+      {
+        status: nextStatus,
+        ...(nextStatus === 'delivered' ? { completedAt: FieldValue.serverTimestamp() } : {}),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    if (orderSnap.exists && orderSnap.data()?.assignedPartnerId === partner.userId) {
+      tx.update(orderRef, {
+        deliveryStatus: nextStatus,
+        orderStatus: mappedOrderStatus,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+
+    if (sellerOrderSnap.exists) {
+      tx.update(sellerOrderRef, {
+        status: mappedOrderStatus,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+
+    tx.set(
+      db.collection('trackingEvents').doc(makeDeterministicId('trk', `${requestId}:${nextStatus}`)),
+      {
+        orderId,
+        sellerOrderId,
+        requestId,
+        customerId,
+        sellerId,
+        assignedPartnerId: partner.userId,
+        status: nextStatus,
+        note: noteText,
+        updatedBy: partner.userId,
+        location: validLocation,
+        timestamp: FieldValue.serverTimestamp(),
+      }
+    );
+
+    return {
+      ok: true,
+      requestId,
+      orderId,
+      sellerOrderId,
+      status: nextStatus,
+      orderStatus: mappedOrderStatus,
+    };
+  });
+
+  // Also mirror shipment history outside transaction (non-blocking)
+  if (updated.sellerOrderId) {
+    const shipSnap = await db
+      .collection('shipments')
+      .where('sellerOrderId', '==', updated.sellerOrderId)
+      .limit(1)
+      .get();
+    if (!shipSnap.empty) {
+      await shipSnap.docs[0].ref.update({
+        deliveryPartnerId: partner.userId,
+        deliveryPartnerName: partner.fullName,
+        status: updated.orderStatus,
+        history: FieldValue.arrayUnion({
+          status: updated.orderStatus,
+          note: `Updated by ${partner.fullName}`,
+          timestamp: nowIso,
+        }),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+  }
+
+  return updated;
+});
+
+/**
+ * 5. notifyDeliveryPartners (2nd Gen Firestore Trigger)
+ * Fans out in-app + FCM push notifications strictly to approved and available
+ * delivery partners when a new pending deliveryRequest is created.
+ */
+export const notifyDeliveryPartners = onDocumentCreated(
+  {
+    region: REGION,
+    database: DATABASE_ID,
+    document: 'deliveryRequests/{requestId}',
+  },
+  async (event) => {
+    const snap = event.data;
+    if (!snap) return;
+
+    const req = snap.data() as Record<string, unknown>;
+    if (req.status !== 'pending') return;
+    if (req.paymentMethod !== 'cod' && req.paymentStatus !== 'paid') return;
+
+    const partnersSnap = await db
+      .collection('deliveryPartners')
+      .where('verificationStatus', '==', 'approved')
+      .get();
+
+    const eligible = partnersSnap.docs
+      .map((d) => ({
+        id: d.id,
+        ...(d.data() as { isAvailable?: boolean; fcmTokens?: string[] }),
+      }))
+      .filter((p) => p.isAvailable !== false);
+
+    if (eligible.length === 0) return;
+
+    const pickupAddr = (req.pickupAddress || {}) as Record<string, unknown>;
+    const dropAddr = (req.deliveryAddress || {}) as Record<string, unknown>;
+    const storeName = String(req.storeName || 'Farm Store');
+    const sellerOrderNumber = String(req.sellerOrderNumber || '');
+    const orderId = String(req.orderId || '');
+    const pickupLabel = String(
+      pickupAddr.line1 || `${storeName}, ${pickupAddr.district || ''}, ${pickupAddr.state || ''}`
+    ).slice(0, 300);
+    const dropLabel = `${dropAddr.city || ''}, ${dropAddr.district || ''}, ${dropAddr.state || ''}`
+      .replace(/^,\s*|,\s*$/g, '')
+      .slice(0, 300);
+    const deliveryFee = Number(req.deliveryFee || 0);
+
+    const batch = db.batch();
+    const tokens: string[] = [];
+
+    for (const partner of eligible) {
+      const notifId = makeDeterministicId('ntf', `${event.params.requestId}:${partner.id}`);
+      batch.set(
+        db.collection('notifications').doc(notifId),
+        {
+          userId: partner.id,
+          title: `New Delivery Request · ${sellerOrderNumber}`,
+          message: `Pickup at ${pickupLabel} → Drop at ${dropLabel}. Fee ₹${deliveryFee.toFixed(2)}.`,
+          type: 'delivery_request',
+          read: false,
+          orderId,
+          deliveryRequestId: event.params.requestId,
+          pickupLocation: pickupLabel,
+          deliveryLocation: dropLabel,
+          deliveryFee,
+          actionRequired: true,
+          status: 'unread',
+          createdAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+      if (Array.isArray(partner.fcmTokens)) {
+        for (const t of partner.fcmTokens) {
+          if (typeof t === 'string' && t.length > 20) tokens.push(t);
+        }
+      }
+    }
+
+    await batch.commit();
+
+    if (tokens.length > 0) {
+      const uniqueTokens = Array.from(new Set(tokens)).slice(0, 500);
+      await messaging
+        .sendEachForMulticast({
+          tokens: uniqueTokens,
+          notification: {
+            title: `New Delivery: ${sellerOrderNumber}`,
+            body: `${storeName} → ${dropLabel} · Fee ₹${deliveryFee.toFixed(2)}`,
+          },
+          data: {
+            type: 'delivery_request',
+            requestId: event.params.requestId,
+            orderId,
+            url: '/delivery/dashboard?tab=requests',
+          },
+        })
+        .catch((err) => {
+          logger.warn('fcm_partner_notify_failed', {
+            reason: err instanceof Error ? err.message : 'fcm_error',
+          });
+        });
+    }
+  }
+);
+
+/**
+ * 6. notifyCustomer (2nd Gen Firestore Trigger)
+ * Sends a customer in-app notification whenever a new tracking milestone is
+ * appended to `trackingEvents/{eventId}`.
+ */
+export const notifyCustomer = onDocumentCreated(
+  {
+    region: REGION,
+    database: DATABASE_ID,
+    document: 'trackingEvents/{eventId}',
+  },
+  async (event) => {
+    const snap = event.data;
+    if (!snap) return;
+
+    const ev = snap.data() as Record<string, unknown>;
+    const customerId = String(ev.customerId || '');
+    const status = String(ev.status || '');
+    if (!customerId || status === 'order_placed') return;
+
+    const label = DELIVERY_STATUS_LABELS[status] || status.replace(/_/g, ' ');
+    const note = String(ev.note || `Your order is now ${label}.`).slice(0, 400);
+    const notifId = makeDeterministicId('cntf', `${event.params.eventId}:${customerId}`);
+
+    await db
+      .collection('notifications')
+      .doc(notifId)
+      .set(
+        {
+          userId: customerId,
+          title: label,
+          message: note,
+          type: 'delivery_update',
+          read: false,
+          orderId: String(ev.orderId || ''),
+          deliveryRequestId: String(ev.requestId || ''),
+          createdAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+  }
+);
+
+/**
+ * 7. getOrderTracking (2nd Gen Callable — STRICTLY READ-ONLY)
+ * Returns authoritative tracking state for the owning customer, assigned partner,
+ * owning farmer, or Admin.
+ */
+export const getOrderTracking = onCall(callableOptions, async (request) => {
+  assertAppCheckIfEnabled(request);
+  if (!request.auth) {
+    throw new HttpsError('unauthenticated', 'Please sign in to view order tracking.');
+  }
+
+  const parsed = TrackingSchema.safeParse(request.data);
+  if (!parsed.success) {
+    throw new HttpsError('invalid-argument', 'A valid orderId is required.');
+  }
+
+  const caller = await verifyCallerRole(request.auth.uid);
+  const { orderId } = parsed.data;
+
+  const orderSnap = await db.collection('orders').doc(orderId).get();
+  if (!orderSnap.exists) {
+    throw new HttpsError('not-found', 'Order not found.');
+  }
+
+  const order = orderSnap.data() as Record<string, unknown>;
+  const isOwnerCustomer = order.customerId === caller.uid;
+  const isAssignedPartner = order.assignedPartnerId === caller.uid;
+
+  const [requestsSnap, eventsSnap] = await Promise.all([
+    db.collection('deliveryRequests').where('orderId', '==', orderId).get(),
+    db.collection('trackingEvents').where('orderId', '==', orderId).get(),
+  ]);
+
+  const requests = requestsSnap.docs.map((d) => ({
+    id: d.id,
+    ...(d.data() as Record<string, unknown>),
+  }));
+  const isOwningFarmer = requests.some((r) => r.sellerId === caller.uid);
+  const isRequestPartner = requests.some((r) => r.assignedPartnerId === caller.uid);
+
+  if (
+    !caller.isAdmin &&
+    !isOwnerCustomer &&
+    !isAssignedPartner &&
+    !isOwningFarmer &&
+    !isRequestPartner
+  ) {
+    throw new HttpsError('permission-denied', 'You are not authorized to view this order tracking.');
+  }
+
+  return {
+    orderId,
+    orderNumber: order.orderNumber || orderId,
+    orderStatus: order.orderStatus || 'Confirmed',
+    deliveryStatus: order.deliveryStatus || 'pending',
+    assignedPartnerName: order.assignedPartnerName || null,
+    assignedPartnerPhone: order.assignedPartnerPhone || null,
+    integrationStatus: order.integrationStatus || 'pending',
+    requests,
+    events: eventsSnap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Record<string, unknown>),
+    })),
+  };
+});

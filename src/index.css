@@ -1,0 +1,168 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  /* Natural Farming Color System */
+  --color-forest-950: #0f3422;
+  --color-forest-900: #174d32;
+  --color-forest-800: #1e6140;
+  --color-forest-700: #28754f;
+
+  --color-leaf-600: #5d8b41;
+  --color-leaf-500: #78a85a;
+  --color-leaf-400: #95bf79;
+
+  --color-fresh-600: #4a7834;
+  --color-fresh-500: #78a85a;
+  --color-fresh-100: #dceed8;
+  --color-fresh-50: #eef6ec;
+
+  --color-mint-100: #dceed8;
+  --color-mint-50: #eef6ec;
+
+  --color-earth-200: #e6d5b3;
+  --color-earth-100: #f4e9d2;
+  --color-earth-50: #faf5ea;
+
+  --color-harvest-600: #b87b1d;
+  --color-harvest-500: #d99a35;
+  --color-harvest-400: #e7b35a;
+  --color-harvest-50: #fbf3e2;
+
+  --color-charcoal-900: #26352b;
+  --color-charcoal-700: #3d4f43;
+  --color-charcoal-500: #5b6e61;
+
+  --color-canvas-50: #f4e9d2;
+  --color-border-hairline: #dce5d8;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: var(--font-sans);
+    color: var(--color-charcoal-900);
+    background-color: #ffffff;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  button, a, select, input, textarea {
+    outline-color: var(--color-leaf-500);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* 3D perspective helper for subtle product card tilt */
+.perspective-1000 {
+  perspective: 1000px;
+}
+
+.preserve-3d {
+  transform-style: preserve-3d;
+}
+
+/* Ambient leaf drift & floating produce animations */
+@keyframes leafDriftA {
+  0% {
+    transform: translate3d(0, -10%, 0) rotate(0deg);
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.72;
+  }
+  85% {
+    opacity: 0.65;
+  }
+  100% {
+    transform: translate3d(42px, 115%, 0) rotate(210deg);
+    opacity: 0;
+  }
+}
+
+@keyframes leafDriftB {
+  0% {
+    transform: translate3d(0, -12%, 0) rotate(-18deg);
+    opacity: 0;
+  }
+  14% {
+    opacity: 0.68;
+  }
+  86% {
+    opacity: 0.6;
+  }
+  100% {
+    transform: translate3d(-48px, 118%, 0) rotate(-195deg);
+    opacity: 0;
+  }
+}
+
+@keyframes produceFloat {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(0, -10px, 0) rotate(3deg);
+  }
+}
+
+@keyframes subtleSway {
+  0%, 100% {
+    transform: rotate(-1.6deg);
+  }
+  50% {
+    transform: rotate(1.6deg);
+  }
+}
+
+.animate-leaf-a {
+  animation: leafDriftA var(--leaf-dur, 12s) linear infinite;
+  animation-delay: var(--leaf-delay, 0s);
+}
+
+.animate-leaf-b {
+  animation: leafDriftB var(--leaf-dur, 14s) linear infinite;
+  animation-delay: var(--leaf-delay, 0s);
+}
+
+.animate-produce-float {
+  animation: produceFloat 5.2s ease-in-out infinite;
+}
+
+.animate-subtle-sway {
+  animation: subtleSway 4.8s ease-in-out infinite;
+  transform-origin: bottom center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .animate-leaf-a,
+  .animate-leaf-b,
+  .animate-produce-float,
+  .animate-subtle-sway {
+    animation: none !important;
+  }
+}

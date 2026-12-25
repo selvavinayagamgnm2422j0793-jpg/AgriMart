@@ -1,0 +1,1883 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  type DocumentData,
+} from 'firebase/firestore';
+import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
+import { auth, db, handleFirestoreError, OperationType, storage } from '../lib/firebase';
+import { DEFAULT_CATEGORIES } from '../constants/categories';
+import { AGRIMART_IMAGES } from '../constants/assets';
+import type {
+  Address,
+  AuditLog,
+  CartItem,
+  Category,
+  CommissionRecord,
+  Coupon,
+  DeliveryPartner,
+  FarmerProfile,
+  MarketplaceSettings,
+  NotificationItem,
+  Order,
+  OrderItemSnapshot,
+  OrderStatus,
+  PaymentRecord,
+  PayoutRecord,
+  Product,
+  Review,
+  SellerOrder,
+  ShipmentRecord,
+  ShippingAddressSnapshot,
+  Store,
+  SupportTicket,
+  UserProfile,
+  VerificationStatus,
+} from '../types';
+
+export function makeSafeId(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `${prefix}_${Date.now().toString(36)}_${rand}`.replace(/[^a-zA-Z0-9_-]/g, '');
+}
+
+function stripUndefined<T extends Record<string, unknown>>(obj: T): T {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out as T;
+}
+
+export async function uploadFileToStorage(
+  folder: 'products' | 'verifications',
+  ownerId: string,
+  file: File
+): Promise<string> {
+  const safeName = `${Date.now()}_${file.name.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+  const storageRef = ref(storage, `${folder}/${ownerId}/${safeName}`);
+  await uploadBytes(storageRef, file, { contentType: file.type });
+  return getDownloadURL(storageRef);
+}
+
+// ------------------------------------------------------------------
+// Public Marketplace Reads
+// ------------------------------------------------------------------
+
+export async function fetchMarketplaceSettings(): Promise<MarketplaceSettings> {
+  const defaults: MarketplaceSettings = {
+    commissionRatePercent: 5,
+    codEnabled: true,
+    freeShippingThreshold: 999,
+    defaultShippingFee: 60,
+    taxRatePercent: 5,
+    heroTitle: 'Fresh harvests, direct from verified Indian farms',
+    heroSubtitle:
+      'Shop heirloom grains, single-origin spices, raw honey, dairy, and daily vegetables straight from independent growers across India.',
+    promoBanner: 'Free farm-to-door delivery on orders above ₹999 · Verified farmers across India',
+    supportEmail: 'support@agrimart.in',
+    supportPhone: '+91 1800 120 4500',
+  };
+  try {
+    const snap = await getDoc(doc(db, 'settings', 'marketplace'));
+    if (!snap.exists()) return defaults;
+    return { ...defaults, ...(snap.data() as MarketplaceSettings) };
+  } catch {
+    return defaults;
+  }
+}
+
+export async function fetchCategories(): Promise<Category[]> {
+  try {
+    const q = query(collection(db, 'categories'), orderBy('sortOrder', 'asc'), limit(50));
+    const snap = await getDocs(q);
+    if (snap.empty) return DEFAULT_CATEGORIES;
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Category, 'id'>) }));
+  } catch {
+    return DEFAULT_CATEGORIES;
+  }
+}
+
+export async function fetchActiveProducts(max = 60): Promise<Product[]> {
+  try {
+    const q = query(
+      collection(db, 'products'),
+      where('status', '==', 'active'),
+      limit(max)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Product, 'id'>) }));
+  } catch (err) {
+    console.warn('Could not load active products:', err);
+    return [];
+  }
+}
+
+export async function fetchApprovedStores(max = 40): Promise<Store[]> {
+  try {
+    const q = query(
+      collection(db, 'stores'),
+      where('approved', '==', true),
+      limit(max)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Store, 'id'>) }));
+  } catch (err) {
+    console.warn('Could not load stores:', err);
+    return [];
+  }
+}
+
+export async function fetchProductById(productId: string): Promise<Product | null> {
+  try {
+    const snap = await getDoc(doc(db, 'products', productId));
+    if (!snap.exists()) return null;
+    return { id: snap.id, ...(snap.data() as Omit<Product, 'id'>) };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `products/${productId}`);
+  }
+}
+
+export async function fetchStoreById(storeId: string): Promise<Store | null> {
+  try {
+    const snap = await getDoc(doc(db, 'stores', storeId));
+    if (!snap.exists()) return null;
+    return { id: snap.id, ...(snap.data() as Omit<Store, 'id'>) };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `stores/${storeId}`);
+  }
+}
+
+export async function fetchProductReviews(productId: string): Promise<Review[]> {
+  try {
+    const q = query(
+      collection(db, 'reviews'),
+      where('productId', '==', productId),
+      limit(40)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Review, 'id'>) }));
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchRecentReviews(max = 6): Promise<Review[]> {
+  try {
+    const q = query(collection(db, 'reviews'), limit(max));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Review, 'id'>) }));
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchActiveCoupons(): Promise<Coupon[]> {
+  try {
+    const q = query(collection(db, 'coupons'), where('active', '==', true), limit(20));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Coupon, 'id'>) }));
+  } catch {
+    return [];
+  }
+}
+
+// ------------------------------------------------------------------
+// User Profile / Cart / Wishlist / Addresses
+// ------------------------------------------------------------------
+
+export async function syncCartToFirestore(userId: string, items: CartItem[]): Promise<void> {
+  try {
+    await setDoc(doc(db, 'carts', userId), {
+      userId,
+      items: items.slice(0, 50),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    console.warn('Cart sync skipped:', err);
+  }
+}
+
+export async function loadCartFromFirestore(userId: string): Promise<CartItem[]> {
+  try {
+    const snap = await getDoc(doc(db, 'carts', userId));
+    if (!snap.exists()) return [];
+    const data = snap.data() as { items?: CartItem[] };
+    return Array.isArray(data.items) ? data.items : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function syncWishlistToFirestore(userId: string, productIds: string[]): Promise<void> {
+  try {
+    await setDoc(doc(db, 'wishlists', userId), {
+      userId,
+      productIds: productIds.slice(0, 100),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    console.warn('Wishlist sync skipped:', err);
+  }
+}
+
+export async function loadWishlistFromFirestore(userId: string): Promise<string[]> {
+  try {
+    const snap = await getDoc(doc(db, 'wishlists', userId));
+    if (!snap.exists()) return [];
+    const data = snap.data() as { productIds?: string[] };
+    return Array.isArray(data.productIds) ? data.productIds : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchUserAddresses(userId: string): Promise<Address[]> {
+  try {
+    const q = query(collection(db, 'addresses'), where('userId', '==', userId), limit(20));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Address, 'id'>) }));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'addresses');
+  }
+}
+
+export async function saveAddress(
+  userId: string,
+  payload: Omit<Address, 'id' | 'userId' | 'createdAt'>
+): Promise<string> {
+  const id = makeSafeId('addr');
+  try {
+    await setDoc(
+      doc(db, 'addresses', id),
+      stripUndefined({
+        userId,
+        label: payload.label.slice(0, 40),
+        fullName: payload.fullName.slice(0, 120),
+        phone: payload.phone.slice(0, 20),
+        line1: payload.line1.slice(0, 200),
+        line2: payload.line2 ? payload.line2.slice(0, 200) : undefined,
+        state: payload.state.slice(0, 80),
+        district: payload.district.slice(0, 80),
+        city: payload.city.slice(0, 80),
+        pinCode: payload.pinCode.slice(0, 6),
+        isDefault: payload.isDefault,
+        createdAt: serverTimestamp(),
+      })
+    );
+    return id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `addresses/${id}`);
+  }
+}
+
+export async function deleteAddress(addressId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'addresses', addressId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `addresses/${addressId}`);
+  }
+}
+
+export async function updateOwnUserProfile(
+  uid: string,
+  fullName: string,
+  phone: string
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      fullName: fullName.trim().slice(0, 120),
+      phone: phone.trim().slice(0, 20),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
+  }
+}
+
+// ------------------------------------------------------------------
+// Farmer Onboarding & Product Management
+// ------------------------------------------------------------------
+
+export async function submitFarmerApplication(
+  userId: string,
+  email: string,
+  data: {
+    fullName: string;
+    mobile: string;
+    farmName: string;
+    farmAddress: string;
+    state: string;
+    district: string;
+    village: string;
+    pinCode: string;
+    farmType: string;
+    documentName?: string;
+    documentUrl?: string;
+  }
+): Promise<void> {
+  try {
+    await setDoc(
+      doc(db, 'farmerProfiles', userId),
+      stripUndefined({
+        userId,
+        email: email.slice(0, 160),
+        fullName: data.fullName.slice(0, 120),
+        mobile: data.mobile.slice(0, 20),
+        farmName: data.farmName.slice(0, 120),
+        farmAddress: data.farmAddress.slice(0, 300),
+        state: data.state.slice(0, 80),
+        district: data.district.slice(0, 80),
+        village: data.village.slice(0, 80),
+        pinCode: data.pinCode.slice(0, 6),
+        farmType: data.farmType.slice(0, 60),
+        documentName: data.documentName ? data.documentName.slice(0, 160) : undefined,
+        documentUrl: data.documentUrl ? data.documentUrl.slice(0, 600) : undefined,
+        verificationStatus: 'pending',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // Create matching pending store record
+    await setDoc(doc(db, 'stores', userId), {
+      sellerId: userId,
+      storeName: data.farmName.slice(0, 120),
+      ownerName: data.fullName.slice(0, 120),
+      description: `${data.farmType} located in ${data.village}, ${data.district}, ${data.state}.`,
+      state: data.state.slice(0, 80),
+      district: data.district.slice(0, 80),
+      village: data.village.slice(0, 80),
+      farmType: data.farmType.slice(0, 60),
+      approved: false,
+      rating: 0,
+      productCount: 0,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `farmerProfiles/${userId}`);
+  }
+}
+
+export async function fetchOwnFarmerProfile(userId: string): Promise<FarmerProfile | null> {
+  try {
+    const snap = await getDoc(doc(db, 'farmerProfiles', userId));
+    if (!snap.exists()) return null;
+    return snap.data() as FarmerProfile;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchFarmerProducts(sellerId: string): Promise<Product[]> {
+  try {
+    const q = query(collection(db, 'products'), where('sellerId', '==', sellerId), limit(100));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Product, 'id'>) }));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'products');
+  }
+}
+
+export async function updateStoreDetails(
+  sellerId: string,
+  payload: {
+    storeName: string;
+    ownerName: string;
+    description: string;
+    state: string;
+    district: string;
+    village: string;
+    farmType: string;
+  }
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'stores', sellerId), {
+      storeName: payload.storeName.slice(0, 120),
+      ownerName: payload.ownerName.slice(0, 120),
+      description: payload.description.slice(0, 600),
+      state: payload.state.slice(0, 80),
+      district: payload.district.slice(0, 80),
+      village: payload.village.slice(0, 80),
+      farmType: payload.farmType.slice(0, 60),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `stores/${sellerId}`);
+  }
+}
+
+export async function createProduct(
+  sellerId: string,
+  storeName: string,
+  data: Omit<Product, 'id' | 'sellerId' | 'storeId' | 'storeName' | 'rating' | 'reviewCount' | 'soldCount' | 'createdAt' | 'updatedAt'>
+): Promise<string> {
+  const id = makeSafeId('prod');
+  try {
+    await setDoc(
+      doc(db, 'products', id),
+      stripUndefined({
+        sellerId,
+        storeId: sellerId,
+        storeName: storeName.slice(0, 120),
+        name: data.name.slice(0, 140),
+        description: data.description.slice(0, 1500),
+        categoryId: data.categoryId.slice(0, 80),
+        categoryName: data.categoryName.slice(0, 80),
+        images: data.images.slice(0, 8),
+        price: Number(data.price),
+        mrp: data.mrp ? Number(data.mrp) : undefined,
+        unit: data.unit.slice(0, 30),
+        stock: Number(data.stock),
+        minOrderQty: Number(data.minOrderQty || 1),
+        maxOrderQty: Number(data.maxOrderQty || Math.max(10, data.stock)),
+        harvestDate: data.harvestDate ? data.harvestDate.slice(0, 30) : undefined,
+        organic: Boolean(data.organic),
+        state: data.state.slice(0, 80),
+        district: data.district.slice(0, 80),
+        deliveryAvailable: Boolean(data.deliveryAvailable),
+        status: data.status,
+        rating: 0,
+        reviewCount: 0,
+        soldCount: 0,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    return id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `products/${id}`);
+  }
+}
+
+export async function updateProduct(
+  productId: string,
+  patch: Partial<
+    Pick<
+      Product,
+      | 'name'
+      | 'description'
+      | 'categoryId'
+      | 'categoryName'
+      | 'images'
+      | 'price'
+      | 'mrp'
+      | 'unit'
+      | 'stock'
+      | 'minOrderQty'
+      | 'maxOrderQty'
+      | 'harvestDate'
+      | 'organic'
+      | 'state'
+      | 'district'
+      | 'deliveryAvailable'
+      | 'status'
+    >
+  >
+): Promise<void> {
+  try {
+    await updateDoc(
+      doc(db, 'products', productId),
+      stripUndefined({
+        ...patch,
+        updatedAt: serverTimestamp(),
+      })
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `products/${productId}`);
+  }
+}
+
+export async function deleteProduct(productId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'products', productId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `products/${productId}`);
+  }
+}
+
+// ------------------------------------------------------------------
+// Multi-Vendor Order Splitting Transaction
+// ------------------------------------------------------------------
+
+export interface PlaceOrderInput {
+  customerId: string;
+  customerName: string;
+  customerEmail: string;
+  cartItems: CartItem[];
+  shippingAddress: ShippingAddressSnapshot;
+  settings: MarketplaceSettings;
+  couponCode?: string;
+  discountAmount?: number;
+  paymentMethod: 'razorpay' | 'cod';
+  paymentStatus: 'pending' | 'paid';
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  verifiedOnServer?: boolean;
+}
+
+export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
+  mainOrderId: string;
+  orderNumber: string;
+  sellerOrderNumbers: string[];
+}> {
+  if (input.cartItems.length === 0) {
+    throw new Error('Your cart is empty.');
+  }
+
+  const orderSeq = Math.floor(1000 + Math.random() * 9000);
+  const tsSuffix = Date.now().toString().slice(-4);
+  const orderNumber = `ORD${orderSeq}${tsSuffix}`;
+  const mainOrderId = makeSafeId('ord');
+
+  // Group cart items by sellerId
+  const groups = new Map<string, { storeName: string; state: string; district: string; items: CartItem[] }>();
+  for (const item of input.cartItems) {
+    const existing = groups.get(item.sellerId);
+    if (existing) {
+      existing.items.push(item);
+    } else {
+      groups.set(item.sellerId, {
+        storeName: item.storeName,
+        state: item.state,
+        district: item.district,
+        items: [item],
+      });
+    }
+  }
+
+  const sellerOrderIds: string[] = [];
+  const sellerOrderNumbers: string[] = [];
+
+  try {
+    await runTransaction(db, async (tx) => {
+      // Read every product doc first to verify live price & stock snapshot
+      const productSnaps = new Map<string, Product>();
+      for (const item of input.cartItems) {
+        const pRef = doc(db, 'products', item.productId);
+        const snap = await tx.get(pRef);
+        if (!snap.exists()) {
+          throw new Error(`Product "${item.name}" is no longer available.`);
+        }
+        const prod = { id: snap.id, ...(snap.data() as Omit<Product, 'id'>) };
+        if (prod.status !== 'active') {
+          throw new Error(`Product "${prod.name}" is currently inactive.`);
+        }
+        if (prod.stock < item.quantity) {
+          throw new Error(`Only ${prod.stock} ${prod.unit} available for "${prod.name}".`);
+        }
+        productSnaps.set(item.productId, prod);
+      }
+
+      let subtotal = 0;
+      let totalItems = 0;
+      const commissionRate = input.settings.commissionRatePercent;
+      let groupIndex = 1;
+
+      const preparedSellerWrites: Array<{
+        sellerId: string;
+        sellerOrderId: string;
+        sellerOrderNumber: string;
+        storeName: string;
+        state: string;
+        district: string;
+        snapshots: OrderItemSnapshot[];
+        groupSubtotal: number;
+        commissionAmount: number;
+        netFarmerAmount: number;
+      }> = [];
+
+      for (const [sellerId, group] of groups.entries()) {
+        const sellerOrderId = makeSafeId(`so${groupIndex}`);
+        const sellerOrderNumber = `${orderNumber}-F0${groupIndex}`;
+        groupIndex += 1;
+
+        let groupSubtotal = 0;
+        const snapshots: OrderItemSnapshot[] = [];
+
+        for (const item of group.items) {
+          const liveProd = productSnaps.get(item.productId)!;
+          const lineTotal = Number((liveProd.price * item.quantity).toFixed(2));
+          groupSubtotal += lineTotal;
+          totalItems += item.quantity;
+          snapshots.push({
+            productId: liveProd.id,
+            name: liveProd.name,
+            price: liveProd.price, // Price snapshot protects history from future price edits
+            unit: liveProd.unit,
+            quantity: item.quantity,
+            image: liveProd.images[0] || item.image,
+            lineTotal,
+          });
+        }
+
+        groupSubtotal = Number(groupSubtotal.toFixed(2));
+        subtotal += groupSubtotal;
+
+        const commissionAmount = Number(((groupSubtotal * commissionRate) / 100).toFixed(2));
+        const netFarmerAmount = Number((groupSubtotal - commissionAmount).toFixed(2));
+
+        sellerOrderIds.push(sellerOrderId);
+        sellerOrderNumbers.push(sellerOrderNumber);
+
+        preparedSellerWrites.push({
+          sellerId,
+          sellerOrderId,
+          sellerOrderNumber,
+          storeName: group.storeName,
+          state: group.state,
+          district: group.district,
+          snapshots,
+          groupSubtotal,
+          commissionAmount,
+          netFarmerAmount,
+        });
+      }
+
+      subtotal = Number(subtotal.toFixed(2));
+      const shippingFee =
+        subtotal >= input.settings.freeShippingThreshold ? 0 : input.settings.defaultShippingFee;
+      const discount = Math.min(subtotal, Number((input.discountAmount || 0).toFixed(2)));
+      const tax = Number((((subtotal - discount) * input.settings.taxRatePercent) / 100).toFixed(2));
+      const total = Number(Math.max(0, subtotal - discount + shippingFee + tax).toFixed(2));
+      const initialOrderStatus: OrderStatus =
+        input.paymentMethod === 'cod' || input.paymentStatus === 'paid'
+          ? 'Confirmed'
+          : 'Pending Payment';
+
+      // Deduct product stock & increment soldCount
+      for (const item of input.cartItems) {
+        const liveProd = productSnaps.get(item.productId)!;
+        tx.update(doc(db, 'products', item.productId), {
+          stock: liveProd.stock - item.quantity,
+          soldCount: (liveProd.soldCount || 0) + item.quantity,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      // Main customer order
+      tx.set(
+        doc(db, 'orders', mainOrderId),
+        stripUndefined({
+          orderNumber,
+          customerId: input.customerId,
+          customerName: input.customerName.slice(0, 120),
+          customerEmail: input.customerEmail.slice(0, 160),
+          shippingAddress: input.shippingAddress,
+          subtotal,
+          shippingFee,
+          tax,
+          discount,
+          total,
+          couponCode: input.couponCode ? input.couponCode.slice(0, 40) : undefined,
+          paymentMethod: input.paymentMethod,
+          paymentStatus: input.paymentStatus,
+          razorpayOrderId: input.razorpayOrderId,
+          razorpayPaymentId: input.razorpayPaymentId,
+          orderStatus: initialOrderStatus,
+          deliveryStatus: 'pending',
+          sellerOrderIds,
+          itemCount: totalItems,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Split Seller Orders, Commissions, and Shipments
+      for (const s of preparedSellerWrites) {
+        const trackingCode = `TRK-${s.sellerOrderNumber}`;
+        tx.set(
+          doc(db, 'sellerOrders', s.sellerOrderId),
+          {
+            mainOrderId,
+            sellerOrderNumber: s.sellerOrderNumber,
+            customerId: input.customerId,
+            customerName: input.customerName.slice(0, 120),
+            sellerId: s.sellerId,
+            storeName: s.storeName.slice(0, 120),
+            items: s.snapshots,
+            subtotal: s.groupSubtotal,
+            commissionRate,
+            commissionAmount: s.commissionAmount,
+            netFarmerAmount: s.netFarmerAmount,
+            status: initialOrderStatus,
+            deliveryPartnerId: '',
+            deliveryPartnerName: '',
+            trackingCode,
+            shippingAddress: input.shippingAddress,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }
+        );
+
+        const commId = makeSafeId('com');
+        const gatewayFee = input.paymentMethod === 'razorpay' ? Number((s.groupSubtotal * 0.02).toFixed(2)) : 0;
+        tx.set(doc(db, 'commissions', commId), {
+          mainOrderId,
+          sellerOrderId: s.sellerOrderId,
+          sellerId: s.sellerId,
+          grossAmount: s.groupSubtotal,
+          ratePercent: commissionRate,
+          commissionAmount: s.commissionAmount,
+          gatewayFee,
+          netSettlement: Number(Math.max(0, s.groupSubtotal - s.commissionAmount - gatewayFee).toFixed(2)),
+          status: 'accrued',
+          createdAt: serverTimestamp(),
+        });
+
+        const shipId = makeSafeId('shp');
+        tx.set(doc(db, 'shipments', shipId), {
+          sellerOrderId: s.sellerOrderId,
+          mainOrderId,
+          sellerId: s.sellerId,
+          storeName: s.storeName.slice(0, 120),
+          customerId: input.customerId,
+          deliveryPartnerId: '',
+          deliveryPartnerName: '',
+          pickupLocation: `${s.storeName}, ${s.district}, ${s.state}`,
+          deliveryAddress: input.shippingAddress,
+          status: initialOrderStatus,
+          trackingCode,
+          history: [
+            {
+              status: initialOrderStatus,
+              note:
+                input.paymentMethod === 'cod'
+                  ? 'Order confirmed with Cash on Delivery'
+                  : input.verifiedOnServer
+                    ? 'Payment verified on server via Razorpay'
+                    : 'Awaiting payment confirmation',
+              timestamp: new Date().toISOString(),
+            },
+          ],
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        // Automatically create a shared deliveryRequest for eligible approved partners
+        // Strictly only for COD or verified paid orders (never failed or cancelled payments)
+        if (input.paymentMethod === 'cod' || input.paymentStatus === 'paid') {
+          const reqId = makeSafeId('dreq');
+          const perStoreDeliveryFee = Number(
+            (shippingFee / Math.max(1, preparedSellerWrites.length)).toFixed(2)
+          );
+          tx.set(doc(db, 'deliveryRequests', reqId), {
+            orderId: mainOrderId,
+            orderNumber,
+            sellerOrderId: s.sellerOrderId,
+            sellerOrderNumber: s.sellerOrderNumber,
+            customerId: input.customerId,
+            customerName: input.customerName.slice(0, 120),
+            sellerId: s.sellerId,
+            storeName: s.storeName.slice(0, 120),
+            pickupAddress: {
+              storeName: s.storeName.slice(0, 120),
+              district: s.district.slice(0, 80),
+              state: s.state.slice(0, 80),
+              line1: `${s.storeName}, ${s.district}, ${s.state}`,
+            },
+            deliveryAddress: input.shippingAddress,
+            items: s.snapshots,
+            orderTotal: s.groupSubtotal,
+            deliveryFee: perStoreDeliveryFee,
+            paymentMethod: input.paymentMethod,
+            paymentStatus: input.paymentStatus,
+            assignedPartnerId: null,
+            rejectedBy: [],
+            status: 'pending',
+            trackingCode,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+
+          // Initial immutable tracking timeline event: Order Placed
+          tx.set(doc(db, 'trackingEvents', makeSafeId('trk')), {
+            orderId: mainOrderId,
+            sellerOrderId: s.sellerOrderId,
+            requestId: reqId,
+            customerId: input.customerId,
+            sellerId: s.sellerId,
+            assignedPartnerId: null,
+            status: 'order_placed',
+            note: `Order ${s.sellerOrderNumber} placed with ${s.storeName}.`,
+            updatedBy: input.customerId,
+            location: null,
+            timestamp: serverTimestamp(),
+          });
+
+          if (input.paymentStatus === 'paid') {
+            tx.set(doc(db, 'trackingEvents', makeSafeId('trk')), {
+              orderId: mainOrderId,
+              sellerOrderId: s.sellerOrderId,
+              requestId: reqId,
+              customerId: input.customerId,
+              sellerId: s.sellerId,
+              assignedPartnerId: null,
+              status: 'payment_confirmed',
+              note: input.verifiedOnServer
+                ? 'Online payment verified via Razorpay.'
+                : 'Payment confirmed.',
+              updatedBy: input.customerId,
+              location: null,
+              timestamp: serverTimestamp(),
+            });
+          }
+        }
+      }
+
+      // Payment record
+      const payId = makeSafeId('pay');
+      tx.set(
+        doc(db, 'payments', payId),
+        stripUndefined({
+          orderId: mainOrderId,
+          customerId: input.customerId,
+          provider: input.paymentMethod,
+          providerOrderId: input.razorpayOrderId,
+          providerPaymentId: input.razorpayPaymentId,
+          amount: total,
+          currency: 'INR',
+          status: input.paymentStatus,
+          verifiedOnServer: Boolean(input.verifiedOnServer),
+          createdAt: serverTimestamp(),
+        })
+      );
+
+      // Clear cart
+      tx.set(doc(db, 'carts', input.customerId), {
+        userId: input.customerId,
+        items: [],
+        updatedAt: serverTimestamp(),
+      });
+    });
+
+    // Best-effort notifications outside transaction
+    for (const sellerId of groups.keys()) {
+      await createNotification(
+        sellerId,
+        'New order received',
+        `Order ${orderNumber} includes items from your store. Open Manage Orders to process.`,
+        'order'
+      );
+    }
+
+    return { mainOrderId, orderNumber, sellerOrderNumbers };
+  } catch (err) {
+    if (err instanceof Error && !err.message.includes('permission')) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.WRITE, `orders/${mainOrderId}`);
+  }
+}
+
+export async function createNotification(
+  userId: string,
+  title: string,
+  message: string,
+  type: string
+): Promise<void> {
+  try {
+    const id = makeSafeId('ntf');
+    await setDoc(doc(db, 'notifications', id), {
+      userId,
+      title: title.slice(0, 120),
+      message: message.slice(0, 400),
+      type: type.slice(0, 40),
+      read: false,
+      createdAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking
+  }
+}
+
+// ------------------------------------------------------------------
+// Role-Scoped Order / Shipment / Commission / Payout Reads
+// ------------------------------------------------------------------
+
+export async function fetchCustomerOrders(customerId: string): Promise<Order[]> {
+  try {
+    const q = query(collection(db, 'orders'), where('customerId', '==', customerId), limit(50));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<Order, 'id'>) }))
+      .sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'orders');
+  }
+}
+
+export async function fetchCustomerSellerOrders(customerId: string): Promise<SellerOrder[]> {
+  try {
+    const q = query(collection(db, 'sellerOrders'), where('customerId', '==', customerId), limit(100));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SellerOrder, 'id'>) }));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'sellerOrders');
+  }
+}
+
+export async function fetchFarmerSellerOrders(sellerId: string): Promise<SellerOrder[]> {
+  try {
+    const q = query(collection(db, 'sellerOrders'), where('sellerId', '==', sellerId), limit(100));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<SellerOrder, 'id'>) }))
+      .sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'sellerOrders');
+  }
+}
+
+export async function fetchFarmerCommissions(sellerId: string): Promise<CommissionRecord[]> {
+  try {
+    const q = query(collection(db, 'commissions'), where('sellerId', '==', sellerId), limit(100));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CommissionRecord, 'id'>) }));
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchFarmerPayouts(sellerId: string): Promise<PayoutRecord[]> {
+  try {
+    const q = query(collection(db, 'payouts'), where('sellerId', '==', sellerId), limit(50));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PayoutRecord, 'id'>) }));
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchCustomerShipments(customerId: string): Promise<ShipmentRecord[]> {
+  try {
+    const q = query(collection(db, 'shipments'), where('customerId', '==', customerId), limit(100));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ShipmentRecord, 'id'>) }));
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchPartnerShipments(partnerId: string): Promise<ShipmentRecord[]> {
+  try {
+    const q = query(collection(db, 'shipments'), where('deliveryPartnerId', '==', partnerId), limit(100));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ShipmentRecord, 'id'>) }));
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchUserNotifications(userId: string): Promise<NotificationItem[]> {
+  try {
+    const q = query(collection(db, 'notifications'), where('userId', '==', userId), limit(40));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<NotificationItem, 'id'>) }))
+      .sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+  } catch {
+    return [];
+  }
+}
+
+export async function markNotificationRead(id: string): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'notifications', id), { read: true });
+  } catch {
+    // Non-blocking
+  }
+}
+
+export async function updateSellerOrderStatus(
+  sellerOrderId: string,
+  status: OrderStatus,
+  extra?: { cancellationReason?: string; returnReason?: string }
+): Promise<void> {
+  try {
+    await updateDoc(
+      doc(db, 'sellerOrders', sellerOrderId),
+      stripUndefined({
+        status,
+        cancellationReason: extra?.cancellationReason,
+        returnReason: extra?.returnReason,
+        updatedAt: serverTimestamp(),
+      })
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `sellerOrders/${sellerOrderId}`);
+  }
+}
+
+export async function updateShipmentStatus(
+  shipment: ShipmentRecord,
+  newStatus: OrderStatus,
+  note: string
+): Promise<void> {
+  const nextHistory = [
+    ...(shipment.history || []),
+    {
+      status: newStatus,
+      note: note.slice(0, 180),
+      timestamp: new Date().toISOString(),
+    },
+  ].slice(-30);
+
+  try {
+    await updateDoc(doc(db, 'shipments', shipment.id), {
+      status: newStatus,
+      history: nextHistory,
+      updatedAt: serverTimestamp(),
+    });
+    await updateDoc(doc(db, 'sellerOrders', shipment.sellerOrderId), {
+      status: newStatus,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `shipments/${shipment.id}`);
+  }
+}
+
+// ------------------------------------------------------------------
+// Delivery Partner Onboarding
+// ------------------------------------------------------------------
+
+export async function submitDeliveryPartnerApplication(
+  userId: string,
+  data: { fullName: string; phone: string; vehicleType: string; state: string; district: string }
+): Promise<void> {
+  try {
+    await setDoc(doc(db, 'deliveryPartners', userId), {
+      userId,
+      fullName: data.fullName.slice(0, 120),
+      phone: data.phone.slice(0, 20),
+      vehicleType: data.vehicleType.slice(0, 40),
+      state: data.state.slice(0, 80),
+      district: data.district.slice(0, 80),
+      verificationStatus: 'pending',
+      isAvailable: true,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `deliveryPartners/${userId}`);
+  }
+}
+
+export async function fetchOwnDeliveryPartner(userId: string): Promise<DeliveryPartner | null> {
+  try {
+    const snap = await getDoc(doc(db, 'deliveryPartners', userId));
+    if (!snap.exists()) return null;
+    return { id: snap.id, ...(snap.data() as Omit<DeliveryPartner, 'id'>) };
+  } catch {
+    return null;
+  }
+}
+
+// ------------------------------------------------------------------
+// Reviews & Support Tickets
+// ------------------------------------------------------------------
+
+export async function submitReview(
+  product: Product,
+  customerId: string,
+  customerName: string,
+  rating: number,
+  comment: string
+): Promise<void> {
+  const id = makeSafeId('rev');
+  try {
+    await setDoc(doc(db, 'reviews', id), {
+      productId: product.id,
+      customerId,
+      customerName: customerName.slice(0, 120),
+      rating: Math.max(1, Math.min(5, Math.round(rating))),
+      comment: comment.trim().slice(0, 800),
+      verifiedPurchase: false,
+      createdAt: serverTimestamp(),
+    });
+    const newCount = (product.reviewCount || 0) + 1;
+    const newAvg = Number(
+      (((product.rating || 0) * (product.reviewCount || 0) + rating) / newCount).toFixed(1)
+    );
+    await updateDoc(doc(db, 'products', product.id), {
+      rating: Math.min(5, newAvg),
+      reviewCount: newCount,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `reviews/${id}`);
+  }
+}
+
+export async function createSupportTicket(
+  userId: string,
+  userName: string,
+  subject: string,
+  message: string
+): Promise<void> {
+  const id = makeSafeId('tkt');
+  try {
+    await setDoc(doc(db, 'supportTickets', id), {
+      userId,
+      userName: userName.slice(0, 120),
+      subject: subject.trim().slice(0, 160),
+      message: message.trim().slice(0, 1500),
+      status: 'open',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `supportTickets/${id}`);
+  }
+}
+
+export async function fetchUserTickets(userId: string): Promise<SupportTicket[]> {
+  try {
+    const q = query(collection(db, 'supportTickets'), where('userId', '==', userId), limit(30));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SupportTicket, 'id'>) }));
+  } catch {
+    return [];
+  }
+}
+
+// ------------------------------------------------------------------
+// Admin Operations & Audit Trail
+// ------------------------------------------------------------------
+
+export async function writeAuditLog(
+  action: string,
+  entityType: string,
+  entityId: string,
+  summary: string
+): Promise<void> {
+  const u = auth.currentUser;
+  if (!u) return;
+  try {
+    const id = makeSafeId('aud');
+    await setDoc(doc(db, 'auditLogs', id), {
+      actorUid: u.uid,
+      actorEmail: (u.email || 'admin@agrimart.in').slice(0, 160),
+      action: action.slice(0, 80),
+      entityType: entityType.slice(0, 60),
+      entityId: entityId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || 'system',
+      summary: summary.slice(0, 400),
+      createdAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking
+  }
+}
+
+export async function fetchAdminCollection<T extends DocumentData>(
+  colName: string,
+  max = 100
+): Promise<Array<T & { id: string }>> {
+  try {
+    const snap = await getDocs(query(collection(db, colName), limit(max)));
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as T) }));
+  } catch (err) {
+    console.warn(`Admin fetch failed for ${colName}:`, err);
+    return [];
+  }
+}
+
+export async function adminSetFarmerVerification(
+  farmer: FarmerProfile,
+  status: VerificationStatus,
+  adminNote: string
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'farmerProfiles', farmer.userId), {
+      verificationStatus: status,
+      adminNote: adminNote.slice(0, 300),
+      updatedAt: serverTimestamp(),
+    });
+    const storeSnap = await getDoc(doc(db, 'stores', farmer.userId));
+    if (storeSnap.exists()) {
+      await updateDoc(doc(db, 'stores', farmer.userId), {
+        approved: status === 'approved',
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await writeAuditLog(
+      `farmer_${status}`,
+      'farmerProfiles',
+      farmer.userId,
+      `Set ${farmer.farmName} verification status to ${status}.`
+    );
+    await createNotification(
+      farmer.userId,
+      `Seller application ${status}`,
+      adminNote || `Your farm store "${farmer.farmName}" status is now ${status}.`,
+      'verification'
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `farmerProfiles/${farmer.userId}`);
+  }
+}
+
+export async function adminSetDeliveryPartnerStatus(
+  partner: DeliveryPartner,
+  status: VerificationStatus
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'deliveryPartners', partner.id), {
+      verificationStatus: status,
+      updatedAt: serverTimestamp(),
+    });
+    await writeAuditLog(
+      `delivery_${status}`,
+      'deliveryPartners',
+      partner.id,
+      `Set delivery partner ${partner.fullName} to ${status}.`
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `deliveryPartners/${partner.id}`);
+  }
+}
+
+export async function adminAssignDeliveryPartner(
+  sellerOrder: SellerOrder,
+  shipment: ShipmentRecord | undefined,
+  partner: DeliveryPartner
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'sellerOrders', sellerOrder.id), {
+      deliveryPartnerId: partner.userId,
+      deliveryPartnerName: partner.fullName.slice(0, 120),
+      deliveryPartnerPhone: partner.phone.slice(0, 20),
+      updatedAt: serverTimestamp(),
+    });
+    if (shipment) {
+      await updateDoc(doc(db, 'shipments', shipment.id), {
+        deliveryPartnerId: partner.userId,
+        deliveryPartnerName: partner.fullName.slice(0, 120),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    // Keep matching deliveryRequest & assignment synced if present
+    const dreqSnap = await getDocs(
+      query(
+        collection(db, 'deliveryRequests'),
+        where('sellerOrderId', '==', sellerOrder.id),
+        limit(1)
+      )
+    );
+    let requestId: string | undefined;
+    if (!dreqSnap.empty) {
+      const reqDoc = dreqSnap.docs[0];
+      requestId = reqDoc.id;
+      await updateDoc(doc(db, 'deliveryRequests', reqDoc.id), {
+        assignedPartnerId: partner.userId,
+        assignedPartnerName: partner.fullName.slice(0, 120),
+        assignedPartnerPhone: partner.phone.slice(0, 20),
+        status: 'accepted',
+        updatedAt: serverTimestamp(),
+      });
+      await setDoc(doc(db, 'deliveryAssignments', reqDoc.id), {
+        requestId: reqDoc.id,
+        orderId: sellerOrder.mainOrderId,
+        sellerOrderId: sellerOrder.id,
+        partnerId: partner.userId,
+        partnerName: partner.fullName.slice(0, 120),
+        partnerPhone: partner.phone.slice(0, 20),
+        customerId: sellerOrder.customerId,
+        sellerId: sellerOrder.sellerId,
+        storeName: sellerOrder.storeName.slice(0, 120),
+        deliveryFee: Number((reqDoc.data() as { deliveryFee?: number }).deliveryFee || 0),
+        status: 'accepted',
+        acceptedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await updateDoc(doc(db, 'orders', sellerOrder.mainOrderId), {
+        assignedPartnerId: partner.userId,
+        assignedPartnerName: partner.fullName.slice(0, 120),
+        assignedPartnerPhone: partner.phone.slice(0, 20),
+        deliveryStatus: 'accepted',
+        updatedAt: serverTimestamp(),
+      });
+      await setDoc(doc(db, 'trackingEvents', makeSafeId('trk')), {
+        orderId: sellerOrder.mainOrderId,
+        sellerOrderId: sellerOrder.id,
+        requestId: reqDoc.id,
+        customerId: sellerOrder.customerId,
+        sellerId: sellerOrder.sellerId,
+        assignedPartnerId: partner.userId,
+        status: 'accepted',
+        note: `Admin assigned ${partner.fullName} to deliver your order.`,
+        updatedBy: auth.currentUser?.uid || partner.userId,
+        location: null,
+        timestamp: serverTimestamp(),
+      });
+    }
+
+    await writeAuditLog(
+      'assign_delivery',
+      'sellerOrders',
+      sellerOrder.id,
+      `Assigned ${partner.fullName} to ${sellerOrder.sellerOrderNumber}.`
+    );
+    const notifId = makeSafeId('ntf');
+    await setDoc(
+      doc(db, 'notifications', notifId),
+      stripUndefined({
+        userId: partner.userId,
+        title: 'New delivery assigned',
+        message: `Pickup from ${sellerOrder.storeName} for order ${sellerOrder.sellerOrderNumber}.`,
+        type: 'delivery_request',
+        read: false,
+        orderId: sellerOrder.mainOrderId,
+        deliveryRequestId: requestId,
+        pickupLocation: shipment?.pickupLocation || sellerOrder.storeName,
+        deliveryLocation: `${sellerOrder.shippingAddress.city}, ${sellerOrder.shippingAddress.district}, ${sellerOrder.shippingAddress.state}`,
+        actionRequired: true,
+        status: 'unread',
+        createdAt: serverTimestamp(),
+      })
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `sellerOrders/${sellerOrder.id}`);
+  }
+}
+
+export async function adminUpdateUserRoleOrStatus(
+  user: UserProfile,
+  patch: Partial<Pick<UserProfile, 'role' | 'status'>>
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'users', user.uid), {
+      ...patch,
+      updatedAt: serverTimestamp(),
+    });
+    await writeAuditLog(
+      'user_update',
+      'users',
+      user.uid,
+      `Updated user ${user.email}: ${JSON.stringify(patch)}`
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}`);
+  }
+}
+
+export async function adminSaveCategory(category: Category): Promise<void> {
+  const id = category.id.replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
+  try {
+    await setDoc(
+      doc(db, 'categories', id),
+      stripUndefined({
+        name: category.name.slice(0, 80),
+        slug: category.slug.slice(0, 80),
+        description: category.description ? category.description.slice(0, 300) : undefined,
+        imageUrl: category.imageUrl ? category.imageUrl.slice(0, 500) : undefined,
+        subcategories: (category.subcategories || []).slice(0, 25),
+        active: category.active,
+        sortOrder: Number(category.sortOrder || 1),
+      })
+    );
+    await writeAuditLog('save_category', 'categories', id, `Saved category ${category.name}`);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `categories/${id}`);
+  }
+}
+
+export async function adminSaveSettings(settings: MarketplaceSettings): Promise<void> {
+  try {
+    await setDoc(
+      doc(db, 'settings', 'marketplace'),
+      stripUndefined({
+        commissionRatePercent: Number(settings.commissionRatePercent),
+        codEnabled: Boolean(settings.codEnabled),
+        freeShippingThreshold: Number(settings.freeShippingThreshold),
+        defaultShippingFee: Number(settings.defaultShippingFee),
+        taxRatePercent: Number(settings.taxRatePercent),
+        heroTitle: settings.heroTitle?.slice(0, 120),
+        heroSubtitle: settings.heroSubtitle?.slice(0, 240),
+        promoBanner: settings.promoBanner?.slice(0, 160),
+        supportEmail: settings.supportEmail?.slice(0, 160),
+        supportPhone: settings.supportPhone?.slice(0, 30),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await writeAuditLog(
+      'update_settings',
+      'settings',
+      'marketplace',
+      `Updated commission to ${settings.commissionRatePercent}%, COD=${settings.codEnabled}`
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'settings/marketplace');
+  }
+}
+
+export async function adminSaveCoupon(coupon: Coupon): Promise<void> {
+  const id = coupon.code.toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  try {
+    await setDoc(
+      doc(db, 'coupons', id),
+      stripUndefined({
+        code: id.slice(0, 40),
+        discountType: coupon.discountType,
+        discountValue: Number(coupon.discountValue),
+        minOrder: Number(coupon.minOrder),
+        maxDiscount: Number(coupon.maxDiscount),
+        active: Boolean(coupon.active),
+        description: coupon.description?.slice(0, 160),
+      })
+    );
+    await writeAuditLog('save_coupon', 'coupons', id, `Saved coupon ${id}`);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `coupons/${id}`);
+  }
+}
+
+export async function adminCreatePayout(
+  sellerId: string,
+  storeName: string,
+  amount: number,
+  period: string,
+  method: string,
+  note: string
+): Promise<void> {
+  const id = makeSafeId('po');
+  try {
+    await setDoc(
+      doc(db, 'payouts', id),
+      stripUndefined({
+        sellerId,
+        storeName: storeName.slice(0, 120),
+        amount: Number(amount),
+        period: period.slice(0, 60),
+        method: method.slice(0, 40),
+        status: 'pending',
+        note: note ? note.slice(0, 300) : undefined,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await writeAuditLog(
+      'create_payout',
+      'payouts',
+      id,
+      `Recorded pending payout ₹${amount} for ${storeName} (${period}).`
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `payouts/${id}`);
+  }
+}
+
+export async function adminUpdatePayoutStatus(
+  payoutId: string,
+  status: PayoutRecord['status'],
+  referenceId?: string
+): Promise<void> {
+  try {
+    await updateDoc(
+      doc(db, 'payouts', payoutId),
+      stripUndefined({
+        status,
+        referenceId: referenceId ? referenceId.slice(0, 100) : undefined,
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await writeAuditLog('update_payout', 'payouts', payoutId, `Marked payout ${status}`);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `payouts/${payoutId}`);
+  }
+}
+
+export async function adminReplyTicket(
+  ticketId: string,
+  status: SupportTicket['status'],
+  adminReply: string
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'supportTickets', ticketId), {
+      status,
+      adminReply: adminReply.slice(0, 1000),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `supportTickets/${ticketId}`);
+  }
+}
+
+export async function adminProcessRefund(order: Order): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'orders', order.id), {
+      paymentStatus: 'refunded',
+      orderStatus: 'Refunded',
+      updatedAt: serverTimestamp(),
+    });
+    for (const soId of order.sellerOrderIds || []) {
+      await updateDoc(doc(db, 'sellerOrders', soId), {
+        status: 'Refunded',
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await writeAuditLog(
+      'process_refund',
+      'orders',
+      order.id,
+      `Marked order ${order.orderNumber} refunded (manual gateway settlement required).`
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `orders/${order.id}`);
+  }
+}
+
+// ------------------------------------------------------------------
+// Optional Development Starter Catalog Seeder (Explicit Admin Action ONLY)
+// ------------------------------------------------------------------
+
+export async function seedStarterCatalog(): Promise<{ stores: number; products: number; categories: number }> {
+  // 1. Seed 13 agriculture categories
+  for (const cat of DEFAULT_CATEGORIES) {
+    await setDoc(doc(db, 'categories', cat.id), {
+      name: cat.name,
+      slug: cat.slug,
+      description: cat.description || '',
+      imageUrl: cat.imageUrl || AGRIMART_IMAGES.heroHarvest,
+      subcategories: cat.subcategories || [],
+      active: true,
+      sortOrder: cat.sortOrder,
+    });
+  }
+
+  // 2. Seed default marketplace settings
+  await setDoc(doc(db, 'settings', 'marketplace'), {
+    commissionRatePercent: 5,
+    codEnabled: true,
+    freeShippingThreshold: 999,
+    defaultShippingFee: 60,
+    taxRatePercent: 5,
+    heroTitle: 'Fresh harvests, direct from verified Indian farms',
+    heroSubtitle:
+      'Shop heirloom grains, single-origin spices, raw honey, dairy, and daily vegetables straight from independent growers across India.',
+    promoBanner: 'Free farm-to-door delivery on orders above ₹999 · Verified farmers across India',
+    supportEmail: 'support@agrimart.in',
+    supportPhone: '+91 1800 120 4500',
+    updatedAt: serverTimestamp(),
+  });
+
+  // 3. Seed welcome coupon
+  await setDoc(doc(db, 'coupons', 'HARVEST10'), {
+    code: 'HARVEST10',
+    discountType: 'percent',
+    discountValue: 10,
+    minOrder: 500,
+    maxDiscount: 250,
+    active: true,
+    description: '10% off up to ₹250 on orders above ₹500',
+  });
+
+  // 4. Seed 3 approved partner stores
+  const starterStores = [
+    {
+      id: 'store_cauvery_organics',
+      sellerId: 'store_cauvery_organics',
+      storeName: 'Cauvery Heritage Farms',
+      ownerName: 'Senthil Murugan',
+      description: 'Third-generation paddy, millet, and vegetable growers from the fertile Cauvery delta.',
+      state: 'Tamil Nadu',
+      district: 'Thanjavur',
+      village: 'Thiruvaiyaru',
+      farmType: 'Certified Organic Farm',
+      approved: true,
+      rating: 4.8,
+      productCount: 3,
+    },
+    {
+      id: 'store_ratnagiri_orchards',
+      sellerId: 'store_ratnagiri_orchards',
+      storeName: 'Konkan Sun Orchards',
+      ownerName: 'Prakash Kulkarni',
+      description: 'Naturally ripened Alphonso mangoes, pomegranates, and coastal plantation produce.',
+      state: 'Maharashtra',
+      district: 'Ratnagiri',
+      village: 'Dapoli',
+      farmType: 'Orchard & Horticulture Estate',
+      approved: true,
+      rating: 4.9,
+      productCount: 2,
+    },
+    {
+      id: 'store_wayanad_spice',
+      sellerId: 'store_wayanad_spice',
+      storeName: 'Malabar Hills Collective',
+      ownerName: 'Ananya Nair',
+      description: 'Smallholder spice, wild forest honey, and A2 dairy collective in the Western Ghats.',
+      state: 'Kerala',
+      district: 'Wayanad',
+      village: 'Kalpetta',
+      farmType: 'Farmer Producer Organisation (FPO)',
+      approved: true,
+      rating: 4.7,
+      productCount: 3,
+    },
+  ];
+
+  for (const s of starterStores) {
+    await setDoc(doc(db, 'stores', s.id), {
+      sellerId: s.sellerId,
+      storeName: s.storeName,
+      ownerName: s.ownerName,
+      description: s.description,
+      state: s.state,
+      district: s.district,
+      village: s.village,
+      farmType: s.farmType,
+      approved: true,
+      rating: s.rating,
+      productCount: s.productCount,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // 5. Seed 8 agricultural products across all 3 stores (showcases multi-vendor cart split!)
+  const starterProducts = [
+    {
+      id: 'prod_heirloom_tomato',
+      sellerId: 'store_cauvery_organics',
+      storeId: 'store_cauvery_organics',
+      storeName: 'Cauvery Heritage Farms',
+      name: 'Farm-Fresh Country Tomatoes',
+      description: 'Naturally vine-ripened tangy Nattu tomatoes picked at dawn without wax coatings or ripening chambers. Ideal for rasam, curries, and chutneys.',
+      categoryId: 'fresh-vegetables',
+      categoryName: 'Fresh Vegetables',
+      images: [AGRIMART_IMAGES.vegetables],
+      price: 58,
+      mrp: 75,
+      unit: 'kg',
+      stock: 140,
+      minOrderQty: 1,
+      maxOrderQty: 20,
+      harvestDate: '2026-12-24',
+      organic: true,
+      state: 'Tamil Nadu',
+      district: 'Thanjavur',
+      deliveryAvailable: true,
+      status: 'active',
+      rating: 4.8,
+      reviewCount: 42,
+      soldCount: 215,
+    },
+    {
+      id: 'prod_aged_basmati',
+      sellerId: 'store_cauvery_organics',
+      storeId: 'store_cauvery_organics',
+      storeName: 'Cauvery Heritage Farms',
+      name: 'Traditional Aged Ponni & Basmati Blend',
+      description: '12-month naturally aged aromatic long-grain rice milled in small batches to preserve bran nutrients and fluffy separate texture.',
+      categoryId: 'rice-and-grains',
+      categoryName: 'Rice and Grains',
+      images: [AGRIMART_IMAGES.grainsMillets],
+      price: 520,
+      mrp: 590,
+      unit: 'bag (5 kg)',
+      stock: 65,
+      minOrderQty: 1,
+      maxOrderQty: 10,
+      harvestDate: '2026-10-15',
+      organic: true,
+      state: 'Tamil Nadu',
+      district: 'Thanjavur',
+      deliveryAvailable: true,
+      status: 'active',
+      rating: 4.9,
+      reviewCount: 64,
+      soldCount: 310,
+    },
+    {
+      id: 'prod_unpolished_ragi',
+      sellerId: 'store_cauvery_organics',
+      storeId: 'store_cauvery_organics',
+      storeName: 'Cauvery Heritage Farms',
+      name: 'Unpolished Finger Millet (Ragi)',
+      description: 'Rain-fed whole red ragi grains sun-dried on clean threshing yards and triple-cleaned. Rich in calcium, iron, and slow-release energy.',
+      categoryId: 'millets',
+      categoryName: 'Millets',
+      images: [AGRIMART_IMAGES.grainsMillets],
+      price: 115,
+      mrp: 140,
+      unit: 'kg',
+      stock: 90,
+      minOrderQty: 1,
+      maxOrderQty: 15,
+      harvestDate: '2026-11-10',
+      organic: true,
+      state: 'Tamil Nadu',
+      district: 'Thanjavur',
+      deliveryAvailable: true,
+      status: 'active',
+      rating: 4.7,
+      reviewCount: 28,
+      soldCount: 150,
+    },
+    {
+      id: 'prod_alphonso_mango',
+      sellerId: 'store_ratnagiri_orchards',
+      storeId: 'store_ratnagiri_orchards',
+      storeName: 'Konkan Sun Orchards',
+      name: 'GI-Tag Ratnagiri Alphonso Mangoes',
+      description: 'Carbide-free hay-ripened Alphonso mangoes hand-harvested from coastal laterite orchards. Rich saffron pulp and unmistakable tropical aroma.',
+      categoryId: 'fresh-fruits',
+      categoryName: 'Fresh Fruits',
+      images: [AGRIMART_IMAGES.fruits],
+      price: 780,
+      mrp: 920,
+      unit: 'dozen',
+      stock: 48,
+      minOrderQty: 1,
+      maxOrderQty: 6,
+      harvestDate: '2026-12-22',
+      organic: true,
+      state: 'Maharashtra',
+      district: 'Ratnagiri',
+      deliveryAvailable: true,
+      status: 'active',
+      rating: 4.9,
+      reviewCount: 91,
+      soldCount: 402,
+    },
+    {
+      id: 'prod_bhagwa_pomegranate',
+      sellerId: 'store_ratnagiri_orchards',
+      storeId: 'store_ratnagiri_orchards',
+      storeName: 'Konkan Sun Orchards',
+      name: 'Ruby Bhagwa Pomegranates',
+      description: 'Deep-red sweet aril pomegranates packed with antioxidants. Carefully graded and cushioned in ventilated corrugated farm boxes.',
+      categoryId: 'fresh-fruits',
+      categoryName: 'Fresh Fruits',
+      images: [AGRIMART_IMAGES.fruits],
+      price: 195,
+      mrp: 240,
+      unit: 'kg',
+      stock: 80,
+      minOrderQty: 1,
+      maxOrderQty: 12,
+      harvestDate: '2026-12-21',
+      organic: false,
+      state: 'Maharashtra',
+      district: 'Ratnagiri',
+      deliveryAvailable: true,
+      status: 'active',
+      rating: 4.6,
+      reviewCount: 31,
+      soldCount: 168,
+    },
+    {
+      id: 'prod_wild_forest_honey',
+      sellerId: 'store_wayanad_spice',
+      storeId: 'store_wayanad_spice',
+      storeName: 'Malabar Hills Collective',
+      name: 'Raw Wildflower Forest Honey',
+      description: 'Unheated, unfiltered raw honey ethically harvested from Western Ghats forest flora by tribal beekeeping cooperatives.',
+      categoryId: 'honey',
+      categoryName: 'Honey',
+      images: [AGRIMART_IMAGES.spicesHoney],
+      price: 440,
+      mrp: 520,
+      unit: '500 g',
+      stock: 55,
+      minOrderQty: 1,
+      maxOrderQty: 10,
+      harvestDate: '2026-12-01',
+      organic: true,
+      state: 'Kerala',
+      district: 'Wayanad',
+      deliveryAvailable: true,
+      status: 'active',
+      rating: 4.9,
+      reviewCount: 53,
+      soldCount: 244,
+    },
+    {
+      id: 'prod_wayanad_spices',
+      sellerId: 'store_wayanad_spice',
+      storeId: 'store_wayanad_spice',
+      storeName: 'Malabar Hills Collective',
+      name: 'Estate Green Cardamom & Black Pepper Trio',
+      description: 'Shade-grown bold 8mm Wayanad green cardamom, Tellicherry black peppercorns, and high-curcumin Lakadong-grade turmeric roots.',
+      categoryId: 'spices',
+      categoryName: 'Spices',
+      images: [AGRIMART_IMAGES.spicesHoney],
+      price: 385,
+      mrp: 450,
+      unit: '250 g',
+      stock: 72,
+      minOrderQty: 1,
+      maxOrderQty: 10,
+      harvestDate: '2026-11-28',
+      organic: true,
+      state: 'Kerala',
+      district: 'Wayanad',
+      deliveryAvailable: true,
+      status: 'active',
+      rating: 4.8,
+      reviewCount: 37,
+      soldCount: 190,
+    },
+    {
+      id: 'prod_a2_ghee_eggs',
+      sellerId: 'store_wayanad_spice',
+      storeId: 'store_wayanad_spice',
+      storeName: 'Malabar Hills Collective',
+      name: 'Cultured A2 Bilona Cow Ghee',
+      description: 'Hand-churned curd ghee prepared from free-grazing indigenous Malnad Gidda cows. Rich nutty aroma, granular texture, zero preservatives.',
+      categoryId: 'dairy-products',
+      categoryName: 'Dairy Products',
+      images: [AGRIMART_IMAGES.dairyFarm],
+      price: 890,
+      mrp: 1050,
+      unit: '500 ml',
+      stock: 34,
+      minOrderQty: 1,
+      maxOrderQty: 5,
+      harvestDate: '2026-12-20',
+      organic: true,
+      state: 'Kerala',
+      district: 'Wayanad',
+      deliveryAvailable: true,
+      status: 'active',
+      rating: 4.9,
+      reviewCount: 46,
+      soldCount: 185,
+    },
+  ];
+
+  for (const p of starterProducts) {
+    await setDoc(doc(db, 'products', p.id), {
+      ...p,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  await writeAuditLog(
+    'seed_starter_catalog',
+    'settings',
+    'marketplace',
+    'Seeded 13 categories, 3 approved stores, and 8 starter products.'
+  );
+
+  return {
+    stores: starterStores.length,
+    products: starterProducts.length,
+    categories: DEFAULT_CATEGORIES.length,
+  };
+}

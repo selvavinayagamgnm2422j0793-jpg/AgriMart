@@ -1,0 +1,37 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isImage() {
+      return request.resource.contentType.matches('image/(jpeg|jpg|png|webp)')
+        && request.resource.size <= 5 * 1024 * 1024;
+    }
+
+    function isDocOrImage() {
+      return (request.resource.contentType.matches('image/(jpeg|jpg|png|webp)')
+        || request.resource.contentType == 'application/pdf')
+        && request.resource.size <= 8 * 1024 * 1024;
+    }
+
+    // Product images: public read, seller-owned write with type & 5MB size limit
+    match /products/{sellerId}/{fileName} {
+      allow read: if true;
+      allow write: if isSignedIn() && request.auth.uid == sellerId && isImage();
+      allow delete: if isSignedIn() && request.auth.uid == sellerId;
+    }
+
+    // Farmer verification documents: strictly owner-only
+    match /verifications/{sellerId}/{fileName} {
+      allow read: if isSignedIn() && request.auth.uid == sellerId;
+      allow write: if isSignedIn() && request.auth.uid == sellerId && isDocOrImage();
+      allow delete: if isSignedIn() && request.auth.uid == sellerId;
+    }
+  }
+}
