@@ -106,6 +106,12 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
   const [payoutPeriod, setPayoutPeriod] = useState('Dec 2026');
   const [payoutMethod, setPayoutMethod] = useState('Bank NEFT');
   const [ticketReplies, setTicketReplies] = useState<Record<string, string>>({});
+  const [pendingUserAction, setPendingUserAction] = useState<{
+    user: UserProfile & { id: string };
+    nextStatus: 'active' | 'suspended';
+  } | null>(null);
+  const [pendingFarmerSuspend, setPendingFarmerSuspend] = useState<(FarmerProfile & { id: string }) | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
 
   const loadAll = async () => {
     setLoading(true);
@@ -399,44 +405,71 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
                     <p className="text-sm text-charcoal-500">No farmer registrations submitted yet.</p>
                   ) : (
                     <div className="space-y-4">
-                      {farmers.map((f) => (
-                        <div key={f.id} className="p-4 rounded-xl bg-canvas-50 border border-border-hairline flex flex-col md:flex-row md:items-center justify-between gap-4">
-                          <div className="text-sm space-y-1">
-                            <p className="font-bold text-charcoal-900">
-                              {f.farmName} <span className="text-xs font-normal text-charcoal-500">· {f.fullName}</span>
-                            </p>
-                            <p className="text-xs text-charcoal-500">
-                              {f.farmType} · {f.village}, {f.district}, {f.state} ({f.pinCode}) · {f.mobile}
-                            </p>
-                            <p className="text-xs font-semibold capitalize text-forest-900">
-                              Status: {f.verificationStatus}
-                            </p>
+                      {farmers.map((f) => {
+                        const statusLabel =
+                          f.verificationStatus === 'approved'
+                            ? 'Approved'
+                            : f.verificationStatus === 'suspended'
+                              ? 'Suspended'
+                              : f.verificationStatus === 'rejected'
+                                ? 'Rejected'
+                                : 'Pending Approval';
+                        const statusStyle =
+                          f.verificationStatus === 'approved'
+                            ? 'bg-fresh-50 border-fresh-600/30 text-forest-900'
+                            : f.verificationStatus === 'suspended' || f.verificationStatus === 'rejected'
+                              ? 'bg-red-50 border-red-200 text-red-800'
+                              : 'bg-amber-50 border-amber-300 text-amber-900';
+                        return (
+                          <div key={f.id} className="p-4 rounded-xl bg-canvas-50 border border-border-hairline flex flex-col md:flex-row md:items-center justify-between gap-4">
+                            <div className="text-sm space-y-1">
+                              <p className="font-bold text-charcoal-900">
+                                {f.farmName} <span className="text-xs font-normal text-charcoal-500">· {f.fullName}</span>
+                              </p>
+                              <p className="text-xs text-charcoal-500">
+                                {f.farmType} · {f.village}, {f.district}, {f.state} ({f.pinCode}) · {f.mobile}
+                              </p>
+                              <span className={`inline-block mt-1 px-2.5 py-0.5 rounded-md border text-xs font-semibold ${statusStyle}`}>
+                                {statusLabel}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => void adminSetFarmerVerification(f, 'approved', 'Approved by Admin').then(() => Promise.all([loadAll(), refreshCatalog()]))}
+                                className="px-3 py-1.5 rounded-lg bg-fresh-600 text-white text-xs font-semibold cursor-pointer"
+                              >
+                                {f.verificationStatus === 'suspended' ? 'Reactivate & Approve' : 'Approve'}
+                              </button>
+                              {f.verificationStatus === 'suspended' && (
+                                <button
+                                  type="button"
+                                  onClick={() => void adminSetFarmerVerification(f, 'pending', 'Moved back to pending review by Admin').then(() => Promise.all([loadAll(), refreshCatalog()]))}
+                                  className="px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 text-xs font-semibold cursor-pointer"
+                                >
+                                  Move to Pending
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => void adminSetFarmerVerification(f, 'rejected', 'Rejected — verify farm docs').then(loadAll)}
+                                className="px-3 py-1.5 rounded-lg bg-red-700 text-white text-xs font-semibold cursor-pointer"
+                              >
+                                Reject
+                              </button>
+                              {f.verificationStatus !== 'suspended' && (
+                                <button
+                                  type="button"
+                                  onClick={() => setPendingFarmerSuspend(f)}
+                                  className="px-3 py-1.5 rounded-lg border border-border-hairline bg-white text-charcoal-700 text-xs font-semibold cursor-pointer"
+                                >
+                                  Suspend
+                                </button>
+                              )}
+                            </div>
                           </div>
-                          <div className="flex flex-wrap gap-2 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => void adminSetFarmerVerification(f, 'approved', 'Approved by Admin').then(() => Promise.all([loadAll(), refreshCatalog()]))}
-                              className="px-3 py-1.5 rounded-lg bg-fresh-600 text-white text-xs font-semibold cursor-pointer"
-                            >
-                              Approve
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void adminSetFarmerVerification(f, 'rejected', 'Rejected — verify farm docs').then(loadAll)}
-                              className="px-3 py-1.5 rounded-lg bg-red-700 text-white text-xs font-semibold cursor-pointer"
-                            >
-                              Reject
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void adminSetFarmerVerification(f, 'suspended', 'Temporarily suspended').then(() => Promise.all([loadAll(), refreshCatalog()]))}
-                              className="px-3 py-1.5 rounded-lg border border-border-hairline bg-white text-charcoal-700 text-xs font-semibold cursor-pointer"
-                            >
-                              Suspend
-                            </button>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -735,7 +768,12 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
 
               {tab === 'users' && (
                 <div className="bg-white border border-border-hairline rounded-2xl p-6 space-y-4">
-                  <h2 className="font-display text-xl font-bold">User Accounts</h2>
+                  <div>
+                    <h2 className="font-display text-xl font-bold">User Accounts</h2>
+                    <p className="text-xs text-charcoal-500 mt-1">
+                      Only an explicit administrator action suspends an account. Pending farmer verification is managed separately under Farmers &amp; Sellers.
+                    </p>
+                  </div>
                   <div className="overflow-x-auto">
                     <table className="w-full text-xs text-left">
                       <thead className="text-charcoal-500 border-b border-border-hairline">
@@ -743,26 +781,53 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
                           <th className="py-2 pr-4">Name</th>
                           <th className="py-2 pr-4">Email</th>
                           <th className="py-2 pr-4">Role</th>
-                          <th className="py-2">Status</th>
+                          <th className="py-2 pr-4">Account Status</th>
+                          <th className="py-2">Action</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-border-hairline">
-                        {users.map((u) => (
-                          <tr key={u.uid}>
-                            <td className="py-2.5 pr-4 font-semibold">{u.fullName}</td>
-                            <td className="py-2.5 pr-4">{u.email}</td>
-                            <td className="py-2.5 pr-4 capitalize">{u.role}</td>
-                            <td className="py-2.5">
-                              <button
-                                type="button"
-                                onClick={() => void adminUpdateUserRoleOrStatus(u, { status: u.status === 'active' ? 'suspended' : 'active' }).then(loadAll)}
-                                className="font-semibold text-forest-900 hover:underline capitalize cursor-pointer"
-                              >
-                                {u.status}
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
+                        {users.map((u) => {
+                          const isSuspended = u.status === 'suspended';
+                          const isAdminUser = u.role === 'admin';
+                          return (
+                            <tr key={u.uid}>
+                              <td className="py-2.5 pr-4 font-semibold">{u.fullName}</td>
+                              <td className="py-2.5 pr-4">{u.email}</td>
+                              <td className="py-2.5 pr-4 capitalize">{u.role}</td>
+                              <td className="py-2.5 pr-4">
+                                <span className={`inline-block px-2 py-0.5 rounded-md border font-semibold ${
+                                  isSuspended
+                                    ? 'bg-red-50 border-red-200 text-red-800'
+                                    : 'bg-fresh-50 border-fresh-600/30 text-forest-900'
+                                }`}>
+                                  {isSuspended ? 'Suspended' : 'Active'}
+                                </span>
+                              </td>
+                              <td className="py-2.5">
+                                {isAdminUser ? (
+                                  <span className="text-charcoal-500">Protected</span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setPendingUserAction({
+                                        user: u,
+                                        nextStatus: isSuspended ? 'active' : 'suspended',
+                                      })
+                                    }
+                                    className={`px-2.5 py-1 rounded-md text-xs font-semibold cursor-pointer ${
+                                      isSuspended
+                                        ? 'bg-fresh-600 text-white hover:bg-forest-900'
+                                        : 'border border-red-200 bg-white text-red-700 hover:bg-red-50'
+                                    }`}
+                                  >
+                                    {isSuspended ? 'Reactivate' : 'Suspend'}
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -867,6 +932,97 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
           )}
         </section>
       </div>
+
+      {pendingUserAction && (
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-border-hairline rounded-2xl p-6 max-w-md w-full space-y-4 shadow-xl">
+            <h3 className="font-display text-lg font-bold text-charcoal-900">
+              {pendingUserAction.nextStatus === 'suspended' ? 'Confirm Account Suspension' : 'Confirm Account Reactivation'}
+            </h3>
+            <p className="text-sm text-charcoal-600 leading-relaxed">
+              {pendingUserAction.nextStatus === 'suspended'
+                ? `Suspend ${pendingUserAction.user.fullName} (${pendingUserAction.user.email})? They will be blocked from signing in until reactivated by an administrator.`
+                : `Reactivate ${pendingUserAction.user.fullName} (${pendingUserAction.user.email})? They will regain account sign-in access.`}
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={() => setPendingUserAction(null)}
+                className="px-4 py-2 rounded-lg border border-border-hairline text-xs font-semibold text-charcoal-700 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={() => {
+                  const target = pendingUserAction;
+                  setActionBusy(true);
+                  void adminUpdateUserRoleOrStatus(target.user, { status: target.nextStatus })
+                    .then(() => loadAll())
+                    .then(() => {
+                      pushToast(
+                        target.nextStatus === 'suspended'
+                          ? `${target.user.fullName} suspended.`
+                          : `${target.user.fullName} reactivated.`,
+                        'success'
+                      );
+                      setPendingUserAction(null);
+                    })
+                    .finally(() => setActionBusy(false));
+                }}
+                className={`px-4 py-2 rounded-lg text-xs font-semibold text-white cursor-pointer disabled:opacity-50 ${
+                  pendingUserAction.nextStatus === 'suspended' ? 'bg-red-700' : 'bg-fresh-600'
+                }`}
+              >
+                {pendingUserAction.nextStatus === 'suspended' ? 'Suspend Account' : 'Reactivate Account'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingFarmerSuspend && (
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-border-hairline rounded-2xl p-6 max-w-md w-full space-y-4 shadow-xl">
+            <h3 className="font-display text-lg font-bold text-charcoal-900">
+              Confirm Farmer Suspension
+            </h3>
+            <p className="text-sm text-charcoal-600 leading-relaxed">
+              Suspend farm store <strong>{pendingFarmerSuspend.farmName}</strong> ({pendingFarmerSuspend.fullName})? The farmer will see an Account Suspended screen until an administrator reactivates or approves their store.
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={() => setPendingFarmerSuspend(null)}
+                className="px-4 py-2 rounded-lg border border-border-hairline text-xs font-semibold text-charcoal-700 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={() => {
+                  const target = pendingFarmerSuspend;
+                  setActionBusy(true);
+                  void adminSetFarmerVerification(target, 'suspended', 'Suspended by Admin')
+                    .then(() => Promise.all([loadAll(), refreshCatalog()]))
+                    .then(() => {
+                      pushToast(`${target.farmName} suspended.`, 'success');
+                      setPendingFarmerSuspend(null);
+                    })
+                    .finally(() => setActionBusy(false));
+                }}
+                className="px-4 py-2 rounded-lg bg-red-700 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+              >
+                Suspend Farmer
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

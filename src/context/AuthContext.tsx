@@ -189,16 +189,21 @@ async function resolveAccountFromFirestore(
     };
   }
 
-  const raw = snap.data() as UserProfile;
+  const raw = snap.data() as Partial<UserProfile>;
   const verifiedRole: UserRole =
-    isBootstrapAdmin || hasAdminDoc ? 'admin' : raw.role;
+    isBootstrapAdmin || hasAdminDoc ? 'admin' : (raw.role || 'customer');
+
+  const normalizedStatus: UserProfile['status'] =
+    raw.status === 'suspended' ? 'suspended' : 'active';
 
   const resolvedProfile: UserProfile = {
-    ...raw,
+    ...(raw as UserProfile),
     uid: fbUser.uid,
     role: verifiedRole,
+    status: normalizedStatus,
   };
 
+  // Only an explicit admin-authorized suspension blocks non-admin accounts.
   if (resolvedProfile.status === 'suspended' && verifiedRole !== 'admin') {
     return {
       profile: resolvedProfile,
@@ -219,6 +224,18 @@ async function resolveAccountFromFirestore(
     };
   }
 
+  const normalizeVerificationStatus = (value: unknown): VerificationStatus => {
+    if (
+      value === 'approved' ||
+      value === 'rejected' ||
+      value === 'suspended' ||
+      value === 'pending'
+    ) {
+      return value;
+    }
+    return 'pending';
+  };
+
   let farmerStatus: VerificationStatus | null = null;
   let deliveryStatus: VerificationStatus | null = null;
 
@@ -226,7 +243,7 @@ async function resolveAccountFromFirestore(
     try {
       const fSnap = await getDoc(doc(db, 'farmerProfiles', fbUser.uid));
       farmerStatus = fSnap.exists()
-        ? ((fSnap.data().verificationStatus as VerificationStatus) || 'pending')
+        ? normalizeVerificationStatus(fSnap.data().verificationStatus)
         : 'pending';
     } catch {
       farmerStatus = 'pending';
@@ -235,7 +252,7 @@ async function resolveAccountFromFirestore(
     try {
       const dSnap = await getDoc(doc(db, 'deliveryPartners', fbUser.uid));
       deliveryStatus = dSnap.exists()
-        ? ((dSnap.data().verificationStatus as VerificationStatus) || 'pending')
+        ? normalizeVerificationStatus(dSnap.data().verificationStatus)
         : 'pending';
     } catch {
       deliveryStatus = 'pending';

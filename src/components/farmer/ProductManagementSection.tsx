@@ -163,38 +163,32 @@ export function ProductManagementSection({
   return (
     <div className="space-y-6">
       {/* Header & KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white border border-border-hairline rounded-2xl p-4 sm:p-5">
-          <p className="text-xs text-charcoal-500">Total Products</p>
-          <p className="font-display text-2xl font-bold text-forest-900 mt-1 tabular-nums">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div className="bg-white border border-border-hairline rounded-2xl p-5 shadow-sm">
+          <p className="text-xs font-semibold text-charcoal-500">Total Products</p>
+          <p className="font-display text-3xl font-bold text-forest-900 mt-1 tabular-nums">
             {counts.all}
           </p>
         </div>
-        <div className="bg-white border border-border-hairline rounded-2xl p-4 sm:p-5">
-          <p className="text-xs text-charcoal-500">Active & In Stock</p>
-          <p className="font-display text-2xl font-bold text-fresh-600 mt-1 tabular-nums">
+        <div className="bg-white border border-border-hairline rounded-2xl p-5 shadow-sm">
+          <p className="text-xs font-semibold text-charcoal-500">Active Products</p>
+          <p className="font-display text-3xl font-bold text-fresh-600 mt-1 tabular-nums">
             {counts.active}
           </p>
         </div>
-        <div className="bg-white border border-border-hairline rounded-2xl p-4 sm:p-5">
-          <p className="text-xs text-charcoal-500">Low Stock (≤ 5)</p>
-          <p className="font-display text-2xl font-bold text-harvest-600 mt-1 tabular-nums">
-            {counts.lowStock}
-          </p>
-        </div>
-        <div className="bg-white border border-border-hairline rounded-2xl p-4 sm:p-5">
-          <p className="text-xs text-charcoal-500">Out of Stock</p>
-          <p className="font-display text-2xl font-bold text-red-700 mt-1 tabular-nums">
+        <div className="bg-white border border-border-hairline rounded-2xl p-5 shadow-sm">
+          <p className="text-xs font-semibold text-charcoal-500">Out of Stock</p>
+          <p className="font-display text-3xl font-bold text-red-700 mt-1 tabular-nums">
             {counts.outOfStock}
           </p>
         </div>
       </div>
 
       {/* Main Container */}
-      <div className="bg-white border border-border-hairline rounded-2xl p-5 sm:p-6 space-y-5">
+      <div className="bg-white border border-border-hairline rounded-2xl p-5 sm:p-6 space-y-5 shadow-sm">
         {/* Top Row */}
         <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex flex-wrap items-center gap-1 p-1 bg-earth-50 border border-earth-200 rounded-xl">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-fresh-50 border border-border-hairline rounded-xl">
             {filterTabs.map((t) => {
               const active = viewFilter === t.id;
               return (
@@ -202,7 +196,7 @@ export function ProductManagementSection({
                   key={t.id}
                   type="button"
                   onClick={() => onChangeViewFilter(t.id)}
-                  className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
+                  className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-all duration-200 cursor-pointer whitespace-nowrap tabular-nums ${
                     active
                       ? 'bg-forest-900 text-white shadow-sm'
                       : 'text-charcoal-700 hover:bg-white'
@@ -218,7 +212,7 @@ export function ProductManagementSection({
             <button
               type="button"
               onClick={() => void onRefresh()}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-border-hairline bg-white hover:bg-earth-50 text-xs font-semibold text-charcoal-900 cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-border-hairline bg-white hover:bg-fresh-50 text-xs font-semibold text-charcoal-900 cursor-pointer whitespace-nowrap transition-colors"
               title="Refresh products from Firestore"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -227,9 +221,9 @@ export function ProductManagementSection({
             <button
               type="button"
               onClick={onAddNew}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-harvest-500 hover:bg-harvest-600 text-white text-xs font-semibold cursor-pointer whitespace-nowrap shadow-sm"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-leaf-500 hover:bg-leaf-400 text-forest-950 text-xs font-bold cursor-pointer whitespace-nowrap shadow-sm hover:-translate-y-0.5 transition-all"
             >
-              <Plus className="w-4 h-4" />
+              <Plus className="w-4 h-4 stroke-[2.5]" />
               Add New Product
             </button>
           </div>
@@ -265,12 +259,12 @@ export function ProductManagementSection({
         {loading && products.length === 0 ? (
           <div className="space-y-3">
             {[1, 2, 3].map((i) => (
-              <div key={i} className="h-20 rounded-xl bg-earth-50 animate-pulse" />
+              <div key={i} className="h-20 rounded-xl bg-fresh-50 animate-pulse" />
             ))}
           </div>
         ) : filtered.length === 0 ? (
-          <div className="py-14 text-center space-y-3 border border-dashed border-earth-200 rounded-2xl bg-earth-50/40">
-            <Package className="w-9 h-9 mx-auto text-forest-900/50" />
+          <div className="py-14 text-center space-y-3 border-2 border-dashed border-leaf-500/35 rounded-2xl bg-fresh-50/50">
+            <Package className="w-9 h-9 mx-auto text-leaf-600" />
             <div>
               <h3 className="font-display text-base font-bold text-forest-900">
                 {viewFilter === 'out-of-stock'
@@ -318,14 +312,14 @@ export function ProductManagementSection({
                   const isOut = p.stock <= 0;
 
                   return (
-                    <tr key={p.id} className="hover:bg-earth-50/40 transition-colors">
+                    <tr key={p.id} className="hover:bg-fresh-50/50 transition-colors">
                       <td className="py-3.5 pr-4">
                         <div className="flex items-center gap-3">
                           <SafeImage
                             src={p.images[0]}
                             alt={p.name}
                             fallbackLabel={p.categoryName}
-                            className="w-14 h-12 rounded-xl object-cover shrink-0 bg-earth-50 border border-border-hairline"
+                            className="w-14 h-12 rounded-xl object-cover shrink-0 bg-fresh-50 border border-border-hairline"
                           />
                           <div className="min-w-0">
                             <p className="font-semibold text-forest-900 truncate max-w-[230px]">
@@ -348,7 +342,7 @@ export function ProductManagementSection({
                           {p.mrp && p.mrp > p.price ? (
                             <>
                               <span className="text-charcoal-500 line-through">₹{p.mrp}</span>
-                              <span className="text-harvest-600 font-semibold">{discountPct}% off</span>
+                              <span className="text-fresh-600 font-semibold">{discountPct}% off</span>
                             </>
                           ) : (
                             <span className="text-charcoal-500">Sold: {p.soldCount || 0}</span>

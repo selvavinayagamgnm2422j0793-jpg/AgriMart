@@ -52,7 +52,7 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
 
   const handleIssueFeedback = (issue: string | null) => {
     if (issue === 'suspended') {
-      setError('Your account is currently suspended. Please contact AgriMart support.');
+      setError('Your account has been suspended by an administrator. Please contact AgriMart support.');
       return true;
     }
     if (issue === 'missing_profile') {
@@ -137,7 +137,7 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
   const activeIssueMessage =
     error ||
     (authIssue === 'suspended'
-      ? 'Your account has been suspended. Please contact AgriMart support.'
+      ? 'Your account has been suspended by an administrator. Please contact AgriMart support.'
       : authIssue === 'missing_profile'
         ? 'Your Firestore user profile could not be found. Please register or contact support.'
         : authIssue === 'email_unverified'

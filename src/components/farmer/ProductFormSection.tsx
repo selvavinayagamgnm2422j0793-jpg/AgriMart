@@ -488,25 +488,25 @@ export function ProductFormSection({
   return (
     <form onSubmit={(e) => void handleSubmit(e)} noValidate className="space-y-6">
       {/* Header */}
-      <div className="bg-white border border-border-hairline rounded-2xl p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4">
+      <div className="bg-white border border-border-hairline rounded-2xl p-5 sm:p-6 shadow-sm flex flex-wrap items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-xs text-charcoal-500">
             <button
               type="button"
               onClick={onCancelEdit}
-              className="inline-flex items-center gap-1 hover:text-forest-900 font-medium cursor-pointer"
+              className="inline-flex items-center gap-1 hover:text-forest-900 font-medium cursor-pointer transition-colors"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               Back to My Products
             </button>
             <span aria-hidden="true">·</span>
-            <span>Direct Publishing</span>
+            <span className="text-fresh-600 font-semibold">Uzhavan Direct</span>
           </div>
           <h2 className="font-display text-xl sm:text-2xl font-bold text-forest-900">
             {editingProduct ? `Edit Product — ${editingProduct.name}` : 'Add New Product'}
           </h2>
           <p className="text-sm text-charcoal-500">
-            Publish your harvest straight to the Uzhavan Direct marketplace with live pricing and stock control.
+            Add your fresh produce with photos, pricing, quantity, and pickup location.
           </p>
         </div>
 
@@ -515,7 +515,7 @@ export function ProductFormSection({
             <button
               type="button"
               onClick={onCancelEdit}
-              className="px-4 py-2.5 rounded-xl border border-border-hairline bg-white hover:bg-earth-50 text-charcoal-900 text-xs font-semibold cursor-pointer whitespace-nowrap"
+              className="px-4 py-2.5 rounded-xl border border-border-hairline bg-white hover:bg-fresh-50 text-charcoal-900 text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors"
             >
               Cancel Edit
             </button>
@@ -523,7 +523,7 @@ export function ProductFormSection({
           <button
             type="submit"
             disabled={saving}
-            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-forest-900 hover:bg-forest-800 text-white text-sm font-semibold shadow-sm transition-all cursor-pointer disabled:opacity-60 whitespace-nowrap"
+            className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-forest-900 hover:bg-forest-800 text-white text-sm font-semibold shadow-sm hover:shadow-md hover:-translate-y-0.5 transition-all cursor-pointer disabled:opacity-60 whitespace-nowrap"
           >
             {saving ? (
               <>
@@ -533,7 +533,7 @@ export function ProductFormSection({
             ) : editingProduct ? (
               'Save Changes'
             ) : status === 'active' ? (
-              'Publish Product'
+              'Add Product'
             ) : (
               'Save as Draft'
             )}
@@ -628,12 +628,12 @@ export function ProductFormSection({
               )}
             </div>
 
-            {/* Farming Method Selector */}
+            {/* Farming Type Selector */}
             <div className="space-y-2">
               <span className="text-xs font-semibold text-charcoal-700 block">
-                Farming Method <span className="text-red-600">*</span>
+                Farming Type <span className="text-red-600">*</span>
               </span>
-              <div className="grid grid-cols-3 gap-2 p-1 bg-earth-50 border border-earth-200 rounded-xl">
+              <div className="grid grid-cols-3 gap-2 p-1.5 bg-fresh-50 border border-border-hairline rounded-xl">
                 {FARMING_METHODS.map((method) => {
                   const active = farmingMethod === method;
                   return (
@@ -641,7 +641,7 @@ export function ProductFormSection({
                       key={method}
                       type="button"
                       onClick={() => setFarmingMethod(method)}
-                      className={`py-2.5 px-3 rounded-lg text-xs font-semibold transition-all cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                      className={`py-2.5 px-3 rounded-lg text-xs font-semibold transition-all duration-200 cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap ${
                         active
                           ? 'bg-forest-900 text-white shadow-sm'
                           : 'text-charcoal-700 hover:bg-white'
@@ -663,7 +663,7 @@ export function ProductFormSection({
                 Pricing & Stock Management
               </h3>
               {discountPercent > 0 ? (
-                <span className="text-xs font-semibold text-harvest-600 tabular-nums">
+                <span className="text-xs font-semibold text-fresh-600 tabular-nums">
                   {discountPercent}% discount · Save ₹{savingsPerUnit} per {unit}
                 </span>
               ) : (
@@ -721,7 +721,7 @@ export function ProductFormSection({
 
               <div className="space-y-1.5">
                 <label htmlFor="prod-stock" className="text-xs font-semibold text-charcoal-700">
-                  Quantity Available <span className="text-red-600">*</span>
+                  Available Quantity <span className="text-red-600">*</span>
                 </label>
                 <input
                   id="prod-stock"
@@ -784,7 +784,7 @@ export function ProductFormSection({
                 <p className="text-charcoal-500">Auto-Calculated Discount</p>
                 <p
                   className={`font-display text-lg font-bold tabular-nums mt-0.5 ${
-                    discountPercent > 0 ? 'text-harvest-600' : 'text-charcoal-500'
+                    discountPercent > 0 ? 'text-fresh-600' : 'text-charcoal-500'
                   }`}
                 >
                   {discountPercent > 0 ? `${discountPercent}% OFF` : '0%'}
@@ -875,7 +875,7 @@ export function ProductFormSection({
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div className="space-y-1.5">
                 <label htmlFor="prod-state" className="text-xs font-semibold text-charcoal-700">
-                  Indian State <span className="text-red-600">*</span>
+                  State <span className="text-red-600">*</span>
                 </label>
                 <select
                   id="prod-state"
@@ -937,7 +937,7 @@ export function ProductFormSection({
 
             <div className="space-y-1.5">
               <label htmlFor="prod-pickup" className="text-xs font-semibold text-charcoal-700">
-                Pickup Address (for delivery partners)
+                Pickup Location
               </label>
               <textarea
                 id="prod-pickup"
@@ -951,7 +951,7 @@ export function ProductFormSection({
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-border-hairline">
-              <label className="flex items-center gap-3 p-3.5 rounded-xl bg-earth-50 border border-earth-200 cursor-pointer">
+              <label className="flex items-center gap-3 p-3.5 rounded-xl bg-fresh-50 border border-border-hairline cursor-pointer">
                 <input
                   type="checkbox"
                   checked={deliveryAvailable}
@@ -993,7 +993,7 @@ export function ProductFormSection({
               <div className="flex items-center gap-2">
                 <ImagePlus className="w-4 h-4 text-fresh-600" />
                 <h3 className="font-display text-sm font-bold text-forest-900">
-                  Product Images
+                  Product Image Upload
                 </h3>
               </div>
               <span className="text-xs text-charcoal-500 tabular-nums">
@@ -1009,13 +1009,13 @@ export function ProductFormSection({
               onDragLeave={() => setDragging(false)}
               onDrop={handleDrop}
               onClick={() => addFilesInputRef.current?.click()}
-              className={`rounded-xl border-2 border-dashed p-5 text-center cursor-pointer transition-colors ${
+              className={`rounded-xl border-2 border-dashed p-6 text-center cursor-pointer transition-all duration-200 ${
                 dragging
-                  ? 'border-forest-900 bg-mint-50'
-                  : 'border-earth-200 bg-earth-50/70 hover:border-leaf-500 hover:bg-mint-50/60'
+                  ? 'border-forest-900 bg-fresh-100'
+                  : 'border-leaf-500/45 bg-fresh-50/70 hover:border-forest-900 hover:bg-fresh-50'
               }`}
             >
-              <UploadCloud className="w-8 h-8 mx-auto text-forest-900/75 mb-2" />
+              <UploadCloud className="w-9 h-9 mx-auto text-forest-900 mb-2" />
               <p className="text-xs font-semibold text-forest-900">
                 Click to upload or drag and drop photos
               </p>
@@ -1057,7 +1057,7 @@ export function ProductFormSection({
               <button
                 type="button"
                 onClick={handleAddImageUrl}
-                className="px-3 py-2 rounded-xl bg-earth-100 hover:bg-earth-200 text-forest-900 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                className="px-3 py-2 rounded-xl bg-fresh-100 hover:bg-leaf-500/30 text-forest-900 text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors"
               >
                 Add
               </button>
@@ -1141,12 +1141,12 @@ export function ProductFormSection({
           </div>
 
           {/* Live Marketplace Card Preview */}
-          <div className="bg-earth-50 border border-earth-200 rounded-2xl p-5 space-y-3">
+          <div className="bg-fresh-50 border border-border-hairline rounded-2xl p-5 space-y-3">
             <p className="text-xs font-semibold text-forest-900">
               Marketplace Preview
             </p>
             <div className="bg-white border border-border-hairline rounded-2xl overflow-hidden shadow-sm">
-              <div className="relative aspect-[4/3] bg-earth-100 overflow-hidden">
+              <div className="relative aspect-[4/3] bg-fresh-100/50 overflow-hidden">
                 {previewImg ? (
                   <SafeImage
                     src={previewImg}
@@ -1155,13 +1155,13 @@ export function ProductFormSection({
                     className="w-full h-full object-cover"
                   />
                 ) : (
-                  <div className="w-full h-full flex flex-col items-center justify-center text-charcoal-500/70 gap-1.5">
+                  <div className="w-full h-full flex flex-col items-center justify-center text-forest-900/50 gap-1.5">
                     <ImagePlus className="w-7 h-7" />
                     <span className="text-xs">Upload photo to preview</span>
                   </div>
                 )}
                 {discountPercent > 0 && (
-                  <span className="absolute top-2.5 left-2.5 px-2.5 py-0.5 rounded-md bg-harvest-500 text-white text-xs font-semibold tabular-nums">
+                  <span className="absolute top-2.5 left-2.5 px-2.5 py-0.5 rounded-md bg-leaf-500 text-forest-950 text-xs font-bold tabular-nums">
                     {discountPercent}% off
                   </span>
                 )}
@@ -1218,22 +1218,22 @@ export function ProductFormSection({
       </div>
 
       {/* Bottom Submit Action Bar (for long forms on mobile/desktop) */}
-      <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-2xl bg-earth-50 border border-earth-200">
-        <p className="text-xs text-charcoal-700">
-          Products marked <strong>Active</strong> appear immediately in the Customer Marketplace without waiting for admin approval.
+      <div className="flex flex-wrap items-center justify-between gap-3 p-4 sm:p-5 rounded-2xl bg-fresh-50 border border-leaf-500/35">
+        <p className="text-xs text-forest-900">
+          Products marked <strong>Active</strong> appear immediately in the Customer Marketplace.
         </p>
         <div className="flex items-center gap-2.5">
           <button
             type="button"
             onClick={onCancelEdit}
-            className="px-4 py-2.5 rounded-xl border border-border-hairline bg-white hover:bg-canvas-50 text-charcoal-900 text-xs font-semibold cursor-pointer"
+            className="px-4 py-2.5 rounded-xl border border-border-hairline bg-white hover:bg-fresh-100/50 text-charcoal-900 text-xs font-semibold cursor-pointer transition-colors"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={saving}
-            className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-harvest-500 hover:bg-harvest-600 text-white text-sm font-semibold shadow-sm transition-colors cursor-pointer disabled:opacity-60"
+            className="inline-flex items-center gap-2 px-7 py-3 rounded-xl bg-forest-900 hover:bg-forest-800 text-white text-sm font-semibold shadow-md hover:shadow-lg hover:-translate-y-0.5 transition-all cursor-pointer disabled:opacity-60"
           >
             {saving ? (
               <>
@@ -1243,7 +1243,7 @@ export function ProductFormSection({
             ) : editingProduct ? (
               'Update Product'
             ) : (
-              'Publish Product'
+              'Add Product'
             )}
           </button>
         </div>
