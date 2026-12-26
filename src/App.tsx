@@ -30,7 +30,20 @@ import {
 
 const PROTECTED_PAGES = new Set<UserRole>(['admin', 'farmer', 'customer', 'delivery']);
 
-function AuthGateScreen({ message }: { message: string }) {
+function AuthGateScreen({
+  message,
+  onGoToLogin,
+}: {
+  message: string;
+  onGoToLogin?: () => void;
+}) {
+  const [showEscape, setShowEscape] = useState(false);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setShowEscape(true), 4500);
+    return () => window.clearTimeout(timer);
+  }, []);
+
   return (
     <main className="min-h-[calc(100vh-180px)] flex items-center justify-center px-4 bg-canvas-50">
       <div className="flex flex-col items-center gap-4 text-center max-w-sm">
@@ -44,6 +57,15 @@ function AuthGateScreen({ message }: { message: string }) {
         <p className="text-xs text-charcoal-500">
           Checking your authentication session and authorized role with AgriMart.
         </p>
+        {showEscape && onGoToLogin && (
+          <button
+            type="button"
+            onClick={onGoToLogin}
+            className="mt-2 px-4 py-2 rounded-lg bg-forest-900 hover:bg-forest-800 text-white text-xs font-semibold cursor-pointer transition-colors"
+          >
+            Continue to Login Page
+          </button>
+        )}
       </div>
     </main>
   );
@@ -96,7 +118,9 @@ function AgriMartShell() {
               ? 'Your AgriMart user profile was not found. Please register or contact support.'
               : authIssue === 'email_unverified'
                 ? 'Please verify your email address before accessing your dashboard.'
-                : 'Please sign in to access your AgriMart dashboard.';
+                : authIssue === 'timeout'
+                  ? 'Could not verify your account status in time. Please check your connection and sign in again.'
+                  : 'Please sign in to access your AgriMart dashboard.';
         if (lastRedirectNoticeRef.current !== `${route.page}:${notice}`) {
           lastRedirectNoticeRef.current = `${route.page}:${notice}`;
         }
@@ -124,20 +148,24 @@ function AgriMartShell() {
   }, [isCheckingAuth, isProtectedDashboard, route.page, firebaseUser, role, authIssue, navigate, pushToast]);
 
   const renderPage = () => {
-    if (isCheckingAuth && (isProtectedDashboard || route.page === 'login')) {
-      return <AuthGateScreen message="Verifying access permissions..." />;
+    const goToLogin = () => navigate({ page: 'login' }, true);
+
+    // Only gate protected dashboards while auth is resolving.
+    // The Login Page must always remain reachable without hanging on a loading screen.
+    if (isCheckingAuth && isProtectedDashboard) {
+      return <AuthGateScreen message="Verifying access permissions..." onGoToLogin={goToLogin} />;
     }
 
     // Never flash unauthorized dashboard content while redirect effect runs
     if (isProtectedDashboard) {
       const requiredRole = route.page as UserRole;
       if (!firebaseUser || !role || authIssue !== null || role !== requiredRole) {
-        return <AuthGateScreen message="Redirecting to your authorized page..." />;
+        return <AuthGateScreen message="Redirecting to your authorized page..." onGoToLogin={goToLogin} />;
       }
     }
 
-    if (route.page === 'login' && firebaseUser && role && !authIssue) {
-      return <AuthGateScreen message="Opening your dashboard..." />;
+    if (route.page === 'login' && !isCheckingAuth && firebaseUser && role && !authIssue) {
+      return <AuthGateScreen message="Opening your dashboard..." onGoToLogin={goToLogin} />;
     }
 
     switch (route.page) {

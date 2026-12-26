@@ -67,6 +67,12 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
       );
       return true;
     }
+    if (issue === 'timeout') {
+      setError(
+        'Could not reach the server to verify your account in time. Please check your internet connection and try again.'
+      );
+      return true;
+    }
     return false;
   };
 
@@ -142,7 +148,9 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
         ? 'Your Firestore user profile could not be found. Please register or contact support.'
         : authIssue === 'email_unverified'
           ? 'Please verify your email address before signing in to your dashboard.'
-          : '');
+          : authIssue === 'timeout'
+            ? 'Could not reach the server to verify your account in time. Please check your internet connection and try again.'
+            : '');
 
   return (
     <main className="min-h-[calc(100vh-140px)] flex items-center justify-center px-4 py-12 bg-canvas-50">

@@ -33,7 +33,37 @@ export type AuthIssue =
   | null
   | 'missing_profile'
   | 'suspended'
-  | 'email_unverified';
+  | 'email_unverified'
+  | 'timeout';
+
+const AUTH_INIT_TIMEOUT_MS = 4000;
+const FIRESTORE_OP_TIMEOUT_MS = 6000;
+
+class TimeoutError extends Error {
+  constructor(label: string) {
+    super(`Timed out while ${label}.`);
+    this.name = 'TimeoutError';
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+  return new Promise<T>((resolve, reject) => {
+    timerId = setTimeout(() => {
+      reject(new TimeoutError(label));
+    }, ms);
+    promise.then(
+      (value) => {
+        if (timerId !== undefined) clearTimeout(timerId);
+        resolve(value);
+      },
+      (err) => {
+        if (timerId !== undefined) clearTimeout(timerId);
+        reject(err);
+      }
+    );
+  });
+}
 
 interface AuthContextValue {
   firebaseUser: User | null;
@@ -92,7 +122,11 @@ async function resolveAccountFromFirestore(
 
   let hasAdminDoc = false;
   try {
-    const adminSnap = await getDoc(doc(db, 'admins', fbUser.uid));
+    const adminSnap = await withTimeout(
+      getDoc(doc(db, 'admins', fbUser.uid)),
+      FIRESTORE_OP_TIMEOUT_MS,
+      'checking admin access'
+    );
     hasAdminDoc = adminSnap.exists();
   } catch {
     hasAdminDoc = false;
@@ -101,8 +135,13 @@ async function resolveAccountFromFirestore(
   const userRef = doc(db, 'users', fbUser.uid);
   let snap;
   try {
-    snap = await getDoc(userRef);
-  } catch {
+    snap = await withTimeout(
+      getDoc(userRef),
+      FIRESTORE_OP_TIMEOUT_MS,
+      'loading user profile'
+    );
+  } catch (err) {
+    const isTimeout = err instanceof TimeoutError;
     if (isBootstrapAdmin || hasAdminDoc) {
       return {
         profile: {
@@ -123,7 +162,11 @@ async function resolveAccountFromFirestore(
       role: null,
       farmerStatus: null,
       deliveryStatus: null,
-      issue: fbUser.emailVerified ? 'missing_profile' : 'email_unverified',
+      issue: isTimeout
+        ? 'timeout'
+        : fbUser.emailVerified
+          ? 'missing_profile'
+          : 'email_unverified',
     };
   }
 
@@ -140,11 +183,15 @@ async function resolveAccountFromFirestore(
       };
       if (fbUser.emailVerified) {
         try {
-          await setDoc(userRef, {
-            ...adminProfile,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
+          await withTimeout(
+            setDoc(userRef, {
+              ...adminProfile,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            }),
+            FIRESTORE_OP_TIMEOUT_MS,
+            'creating admin profile'
+          );
         } catch {
           // non-blocking
         }
@@ -167,11 +214,25 @@ async function resolveAccountFromFirestore(
         role: 'customer',
         status: 'active',
       };
-      await setDoc(userRef, {
-        ...customerProfile,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      try {
+        await withTimeout(
+          setDoc(userRef, {
+            ...customerProfile,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+          FIRESTORE_OP_TIMEOUT_MS,
+          'creating customer profile'
+        );
+      } catch (err) {
+        return {
+          profile: null,
+          role: null,
+          farmerStatus: null,
+          deliveryStatus: null,
+          issue: err instanceof TimeoutError ? 'timeout' : 'missing_profile',
+        };
+      }
       return {
         profile: customerProfile,
         role: 'customer',
@@ -275,16 +336,25 @@ async function resolveAccountFromFirestore(
 
   if (verifiedRole === 'farmer') {
     try {
-      const fSnap = await getDoc(doc(db, 'farmerProfiles', fbUser.uid));
+      const fSnap = await withTimeout(
+        getDoc(doc(db, 'farmerProfiles', fbUser.uid)),
+        FIRESTORE_OP_TIMEOUT_MS,
+        'loading farmer profile'
+      );
       farmerStatus = fSnap.exists()
         ? normalizeVerificationStatus(fSnap.data().verificationStatus)
         : 'pending';
     } catch {
+      // Farmer profile lookup error must not block the entire app or auto-approve.
       farmerStatus = 'pending';
     }
   } else if (verifiedRole === 'delivery') {
     try {
-      const dSnap = await getDoc(doc(db, 'deliveryPartners', fbUser.uid));
+      const dSnap = await withTimeout(
+        getDoc(doc(db, 'deliveryPartners', fbUser.uid)),
+        FIRESTORE_OP_TIMEOUT_MS,
+        'loading delivery profile'
+      );
       deliveryStatus = dSnap.exists()
         ? normalizeVerificationStatus(dSnap.data().verificationStatus)
         : 'pending';
@@ -334,17 +404,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       setRoleLoading(true);
       try {
-        const res = await resolveAccountFromFirestore(user, {
-          allowCreateCustomerOnMissing: false,
-        });
+        const res = await withTimeout(
+          resolveAccountFromFirestore(user, {
+            allowCreateCustomerOnMissing: false,
+          }),
+          FIRESTORE_OP_TIMEOUT_MS * 2,
+          'verifying account session'
+        );
         applyResolved(user, res);
-      } catch {
+      } catch (err) {
+        console.warn('Auth profile hydration failed:', err);
         applyResolved(user, {
           profile: null,
           role: null,
           farmerStatus: null,
           deliveryStatus: null,
-          issue: 'missing_profile',
+          issue: err instanceof TimeoutError ? 'timeout' : 'missing_profile',
         });
       } finally {
         setRoleLoading(false);
@@ -355,12 +430,49 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
-      if (manualFlowRef.current) return;
-      void hydrateUser(user);
-    });
-    return unsub;
-  }, [hydrateUser]);
+    let settled = false;
+    const initTimer = window.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        console.warn('Firebase onAuthStateChanged did not respond in time; unlocking app UI.');
+        setRoleLoading(false);
+        setAuthReady(true);
+      }
+    }, AUTH_INIT_TIMEOUT_MS);
+
+    let unsub: (() => void) | undefined;
+    try {
+      unsub = onAuthStateChanged(
+        auth,
+        (user) => {
+          settled = true;
+          window.clearTimeout(initTimer);
+          if (manualFlowRef.current) return;
+          void hydrateUser(user);
+        },
+        (err) => {
+          settled = true;
+          window.clearTimeout(initTimer);
+          console.warn('Firebase Auth listener error:', err);
+          applyResolved(null, null);
+          setRoleLoading(false);
+          setAuthReady(true);
+        }
+      );
+    } catch (err) {
+      settled = true;
+      window.clearTimeout(initTimer);
+      console.warn('Failed to attach Firebase Auth listener:', err);
+      applyResolved(null, null);
+      setRoleLoading(false);
+      setAuthReady(true);
+    }
+
+    return () => {
+      window.clearTimeout(initTimer);
+      if (unsub) unsub();
+    };
+  }, [applyResolved, hydrateUser]);
 
   const signInWithGoogleLogin = useCallback(async () => {
     manualFlowRef.current = true;
