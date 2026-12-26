@@ -20,6 +20,7 @@ import {
   type User,
 } from 'firebase/auth';
 import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
+import firebaseConfig from '../../firebase-applet-config.json';
 import { auth, db, googleProvider } from '../lib/firebase';
 import {
   ADMIN_BOOTSTRAP_EMAIL,
@@ -189,22 +190,55 @@ async function resolveAccountFromFirestore(
     };
   }
 
-  const raw = snap.data() as Partial<UserProfile>;
+  const raw = snap.data() as Record<string, unknown>;
+  const rawRoleText =
+    typeof raw.role === 'string' ? raw.role.trim().toLowerCase() : '';
+  const parsedRole: UserRole =
+    rawRoleText === 'admin' ||
+    rawRoleText === 'farmer' ||
+    rawRoleText === 'delivery' ||
+    rawRoleText === 'customer'
+      ? rawRoleText
+      : 'customer';
   const verifiedRole: UserRole =
-    isBootstrapAdmin || hasAdminDoc ? 'admin' : (raw.role || 'customer');
+    isBootstrapAdmin || hasAdminDoc ? 'admin' : parsedRole;
 
-  const normalizedStatus: UserProfile['status'] =
-    raw.status === 'suspended' ? 'suspended' : 'active';
+  const normalizedStatusField =
+    typeof raw.status === 'string' ? raw.status.trim().toLowerCase() : undefined;
+  const normalizedAccountStatusField =
+    typeof raw.accountStatus === 'string'
+      ? raw.accountStatus.trim().toLowerCase()
+      : undefined;
+  const isBlockedFlag = raw.blocked === true;
+
+  // Keep genuine admin suspension protection:
+  // 1) Explicit `status: 'suspended'` written by AdminDashboard always blocks non-admin accounts.
+  // 2) Only when `status` is absent, also honor `accountStatus: 'suspended'` or `blocked: true`.
+  const isAccountSuspended =
+    normalizedStatusField === 'suspended' ||
+    (normalizedStatusField === undefined &&
+      (normalizedAccountStatusField === 'suspended' || isBlockedFlag));
+
+  const normalizedStatus: UserProfile['status'] = isAccountSuspended
+    ? 'suspended'
+    : 'active';
 
   const resolvedProfile: UserProfile = {
-    ...(raw as UserProfile),
+    ...(raw as unknown as UserProfile),
     uid: fbUser.uid,
     role: verifiedRole,
     status: normalizedStatus,
   };
 
-  // Only an explicit admin-authorized suspension blocks non-admin accounts.
-  if (resolvedProfile.status === 'suspended' && verifiedRole !== 'admin') {
+  if (isAccountSuspended && verifiedRole !== 'admin') {
+    console.warn('Account blocked as suspended:', {
+      databaseId: firebaseConfig.firestoreDatabaseId,
+      path: `users/${fbUser.uid}`,
+      role: verifiedRole,
+      status: raw.status ?? null,
+      accountStatus: raw.accountStatus ?? null,
+      blocked: raw.blocked ?? null,
+    });
     return {
       profile: resolvedProfile,
       role: verifiedRole,
