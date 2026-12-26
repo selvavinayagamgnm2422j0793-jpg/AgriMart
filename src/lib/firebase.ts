@@ -1,13 +1,35 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  type Firestore,
+} from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
 
-// Explicit database ID required for AI Studio provisioned Firestore Enterprise instance
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+// Explicit database ID required for AI Studio provisioned Firestore Enterprise instance.
+// Force long-polling so connections never stall behind proxies, VPNs, or preview iframes.
+function createFirestoreInstance(): Firestore {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        experimentalForceLongPolling: true,
+        ignoreUndefinedProperties: true,
+      },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+}
+
+export const db = createFirestoreInstance();
 export const auth = getAuth(app);
 export const storage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
@@ -66,17 +88,19 @@ export function handleFirestoreError(
 }
 
 export async function testConnection(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
   try {
     await getDocFromServer(doc(db, 'settings', 'marketplace'));
     return true;
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Firebase client appears offline. Please check configuration.');
+    const msg = error instanceof Error ? error.message.toLowerCase() : '';
+    if (msg.includes('client is offline') || msg.includes('unavailable')) {
+      console.warn('Firestore connection temporarily unavailable; retrying automatically when online.');
       return false;
     }
     // Permission denied or missing doc still confirms live server connectivity
     return true;
   }
 }
-
-void testConnection();
