@@ -41,15 +41,35 @@ export const FARM_TYPES = [
 
 export const PRODUCT_UNITS = [
   'kg',
+  'gram',
+  'litre',
+  'piece',
+  'packet',
+  'quintal',
   '500 g',
   '250 g',
-  'litre',
   '500 ml',
   'dozen',
-  'piece',
   'bunch',
-  'bag (5 kg)',
-  'bag (10 kg)',
-  'bag (25 kg)',
   'box',
+];
+
+export const FARMING_METHODS = ['Organic', 'Natural', 'Conventional'] as const;
+
+export interface FarmerCategoryOption {
+  key: string;
+  label: string;
+  categoryId: string;
+}
+
+export const FARMER_PRODUCT_CATEGORIES: FarmerCategoryOption[] = [
+  { key: 'vegetables', label: 'Vegetables', categoryId: 'fresh-vegetables' },
+  { key: 'fruits', label: 'Fruits', categoryId: 'fresh-fruits' },
+  { key: 'grains', label: 'Grains', categoryId: 'rice-and-grains' },
+  { key: 'rice', label: 'Rice', categoryId: 'rice-and-grains' },
+  { key: 'pulses', label: 'Pulses', categoryId: 'pulses-and-lentils' },
+  { key: 'spices', label: 'Spices', categoryId: 'spices' },
+  { key: 'oil-seeds', label: 'Oil Seeds', categoryId: 'oil-seeds' },
+  { key: 'dairy-products', label: 'Dairy Products', categoryId: 'dairy-products' },
+  { key: 'organic-products', label: 'Organic Products', categoryId: 'organic-products' },
 ];

@@ -96,11 +96,20 @@ export interface Category {
   sortOrder: number;
 }
 
+export type FarmingMethod = 'Organic' | 'Natural' | 'Conventional';
+
+export function computeDiscountPercent(price: number, marketPrice?: number): number {
+  if (!marketPrice || !Number.isFinite(marketPrice) || !Number.isFinite(price)) return 0;
+  if (marketPrice <= price || price <= 0) return 0;
+  return Math.min(100, Math.round(((marketPrice - price) / marketPrice) * 100));
+}
+
 export interface Product {
   id: string;
   sellerId: string;
   storeId: string;
   storeName: string;
+  farmerName?: string;
   name: string;
   description: string;
   categoryId: string;
@@ -108,14 +117,19 @@ export interface Product {
   images: string[];
   price: number;
   mrp?: number;
+  discountPercent?: number;
   unit: string;
   stock: number;
   minOrderQty: number;
   maxOrderQty: number;
   harvestDate?: string;
+  expiryDate?: string;
+  farmingMethod?: FarmingMethod;
   organic: boolean;
   state: string;
   district: string;
+  village?: string;
+  pickupAddress?: string;
   deliveryAvailable: boolean;
   status: ProductStatus;
   rating: number;

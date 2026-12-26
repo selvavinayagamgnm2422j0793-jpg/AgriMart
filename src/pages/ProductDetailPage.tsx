@@ -184,17 +184,19 @@ export function ProductDetailPage({ productId, navigate }: ProductDetailPageProp
         {/* Contiguous Purchase Module */}
         <div className="space-y-6">
           <div className="space-y-2">
-            <div className="flex items-center gap-2 text-xs text-charcoal-500">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-charcoal-500">
               <span>{product.categoryName}</span>
-              {product.organic && (
+              {(product.farmingMethod || product.organic) && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span className="text-fresh-600 font-semibold">Certified Organic</span>
+                  <span className="text-fresh-600 font-semibold">
+                    {product.farmingMethod || 'Organic'} Farming
+                  </span>
                 </>
               )}
               <span aria-hidden="true">·</span>
-              <span className={product.stock > 0 ? 'text-fresh-600 font-medium' : 'text-red-600 font-medium'}>
-                {product.stock > 0 ? `${product.stock} ${product.unit} in stock` : 'Out of stock'}
+              <span className={product.stock > 0 ? 'text-fresh-600 font-medium tabular-nums' : 'text-red-600 font-medium'}>
+                {product.stock > 0 ? `${product.stock} ${product.unit} available` : 'Out of stock'}
               </span>
             </div>
 
@@ -217,7 +219,7 @@ export function ProductDetailPage({ productId, navigate }: ProductDetailPageProp
                 className="inline-flex items-center gap-1.5 text-forest-900 font-semibold hover:underline cursor-pointer"
               >
                 <StoreIcon className="w-4 h-4" />
-                {product.storeName}
+                {product.farmerName ? `${product.farmerName} (${product.storeName})` : product.storeName}
               </button>
             </div>
           </div>
@@ -303,12 +305,15 @@ export function ProductDetailPage({ productId, navigate }: ProductDetailPageProp
             <p>{product.description}</p>
           </div>
 
-          <dl className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-border-hairline text-xs">
+          <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-4 border-t border-border-hairline text-xs">
             <div className="flex items-start gap-2.5">
               <MapPin className="w-4 h-4 text-fresh-600 shrink-0 mt-0.5" />
               <div>
                 <dt className="text-charcoal-500">Farm origin</dt>
-                <dd className="font-semibold text-charcoal-900">{product.district}, {product.state}</dd>
+                <dd className="font-semibold text-charcoal-900">
+                  {product.village ? `${product.village}, ` : ''}
+                  {product.district}, {product.state}
+                </dd>
               </div>
             </div>
             <div className="flex items-start gap-2.5">
@@ -326,6 +331,15 @@ export function ProductDetailPage({ productId, navigate }: ProductDetailPageProp
                 <div>
                   <dt className="text-charcoal-500">Harvested on</dt>
                   <dd className="font-semibold text-charcoal-900 tabular-nums">{product.harvestDate}</dd>
+                </div>
+              </div>
+            )}
+            {product.expiryDate && (
+              <div className="flex items-start gap-2.5">
+                <Calendar className="w-4 h-4 text-harvest-500 shrink-0 mt-0.5" />
+                <div>
+                  <dt className="text-charcoal-500">Best before / Expiry</dt>
+                  <dd className="font-semibold text-charcoal-900 tabular-nums">{product.expiryDate}</dd>
                 </div>
               </div>
             )}

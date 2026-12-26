@@ -1,18 +1,20 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
+  AlertCircle,
   BarChart3,
   Bell,
   Boxes,
   CheckCircle2,
   Clock,
+  ExternalLink,
   IndianRupee,
   LayoutDashboard,
   Package,
-  Pencil,
+  PackageCheck,
+  PackageX,
   Plus,
   ShoppingBag,
   Store as StoreIcon,
-  Trash2,
 } from 'lucide-react';
 import {
   Bar,
@@ -23,18 +25,19 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { SafeImage } from '../components/SafeImage';
+import { ProductFormSection } from '../components/farmer/ProductFormSection';
+import {
+  ProductManagementSection,
+  type ProductViewFilter,
+} from '../components/farmer/ProductManagementSection';
 import {
   FARM_TYPES,
   getDistrictsForState,
   INDIAN_STATES,
-  PRODUCT_UNITS,
 } from '../constants/indiaLocations';
 import { useAuth } from '../context/AuthContext';
 import { useMarketplace } from '../context/MarketplaceContext';
 import {
-  createProduct,
-  deleteProduct,
   fetchFarmerCommissions,
   fetchFarmerPayouts,
   fetchFarmerProducts,
@@ -43,10 +46,8 @@ import {
   fetchStoreById,
   fetchUserNotifications,
   markNotificationRead,
-  updateProduct,
   updateSellerOrderStatus,
   updateStoreDetails,
-  uploadFileToStorage,
 } from '../services/marketplaceService';
 import type {
   AppRoute,
@@ -66,9 +67,18 @@ interface FarmerDashboardProps {
 }
 
 export function FarmerDashboard({ initialTab = 'overview', navigate }: FarmerDashboardProps) {
-  const { firebaseUser, farmerStatus, isAdmin } = useAuth();
+  const { firebaseUser, profile, farmerStatus, isAdmin } = useAuth();
   const { categories, refreshCatalog, pushToast } = useMarketplace();
-  const [tab, setTab] = useState(initialTab);
+  const [tab, setTab] = useState(
+    initialTab === 'active-products' || initialTab === 'out-of-stock' ? 'products' : initialTab
+  );
+  const [productViewFilter, setProductViewFilter] = useState<ProductViewFilter>(
+    initialTab === 'active-products'
+      ? 'active'
+      : initialTab === 'out-of-stock'
+        ? 'out-of-stock'
+        : 'all'
+  );
   const [farmerProfile, setFarmerProfile] = useState<FarmerProfile | null>(null);
   const [store, setStore] = useState<Store | null>(null);
   const [products, setProducts] = useState<Product[]>([]);
@@ -78,25 +88,12 @@ export function FarmerDashboard({ initialTab = 'overview', navigate }: FarmerDas
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [loading, setLoading] = useState(true);
 
-  // Add/Edit product form state
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [prodName, setProdName] = useState('');
-  const [prodDesc, setProdDesc] = useState('');
-  const [prodCatId, setProdCatId] = useState(categories[0]?.id || 'fresh-vegetables');
-  const [prodPrice, setProdPrice] = useState('');
-  const [prodMrp, setProdMrp] = useState('');
-  const [prodUnit, setProdUnit] = useState('kg');
-  const [prodStock, setProdStock] = useState('25');
-  const [prodMinQty, setProdMinQty] = useState('1');
-  const [prodMaxQty, setProdMaxQty] = useState('15');
-  const [prodHarvest, setProdHarvest] = useState('');
-  const [prodOrganic, setProdOrganic] = useState(true);
-  const [prodState, setProdState] = useState('Tamil Nadu');
-  const [prodDistrict, setProdDistrict] = useState('Thanjavur');
-  const [prodDelivery, setProdDelivery] = useState(true);
-  const [prodImageUrl, setProdImageUrl] = useState('');
-  const [prodFile, setProdFile] = useState<File | null>(null);
-  const [savingProd, setSavingProd] = useState(false);
+  const [editingProduct, setEditingProduct] = useState<Product | null>(null);
+  const [lastSavedBanner, setLastSavedBanner] = useState<{
+    productId: string;
+    name: string;
+    mode: 'created' | 'updated';
+  } | null>(null);
 
   // Store management form
   const [storeName, setStoreName] = useState('');
@@ -135,9 +132,6 @@ export function FarmerDashboard({ initialTab = 'overview', navigate }: FarmerDas
         setStoreDistrict(st.district);
         setStoreVillage(st.village || '');
         setStoreType(st.farmType);
-      } else if (fp) {
-        setProdState(fp.state);
-        setProdDistrict(fp.district);
       }
     } finally {
       setLoading(false);
@@ -181,103 +175,47 @@ export function FarmerDashboard({ initialTab = 'overview', navigate }: FarmerDas
   const effectiveStatus = farmerProfile?.verificationStatus || farmerStatus || 'pending';
   const isApproved = isAdmin || effectiveStatus === 'approved';
 
-  const resetProductForm = () => {
-    setEditingId(null);
-    setProdName('');
-    setProdDesc('');
-    setProdPrice('');
-    setProdMrp('');
-    setProdStock('25');
-    setProdHarvest('');
-    setProdImageUrl('');
-    setProdFile(null);
-  };
+  const activeProductCount = useMemo(
+    () => products.filter((p) => p.status === 'active' && p.stock > 0).length,
+    [products]
+  );
+  const outOfStockCount = useMemo(
+    () => products.filter((p) => p.stock <= 0).length,
+    [products]
+  );
 
-  const handleEditProduct = (p: Product) => {
-    setEditingId(p.id);
-    setProdName(p.name);
-    setProdDesc(p.description);
-    setProdCatId(p.categoryId);
-    setProdPrice(String(p.price));
-    setProdMrp(p.mrp ? String(p.mrp) : '');
-    setProdUnit(p.unit);
-    setProdStock(String(p.stock));
-    setProdMinQty(String(p.minOrderQty || 1));
-    setProdMaxQty(String(p.maxOrderQty || 15));
-    setProdHarvest(p.harvestDate || '');
-    setProdOrganic(p.organic);
-    setProdState(p.state);
-    setProdDistrict(p.district);
-    setProdDelivery(p.deliveryAvailable);
-    setProdImageUrl(p.images[0] || '');
+  const handleOpenAddProduct = () => {
+    setEditingProduct(null);
+    setLastSavedBanner(null);
     setTab('add-product');
   };
 
-  const handleSaveProduct = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!firebaseUser) return;
-    if (!isApproved) {
-      pushToast(`Your farmer account is ${effectiveStatus}. Only approved farmers can publish or update products.`, 'error');
+  const handleEditProduct = (p: Product) => {
+    if (p.sellerId !== firebaseUser.uid && !isAdmin) {
+      pushToast('You can only edit your own products.', 'error');
       return;
     }
-    setSavingProd(true);
-    try {
-      const cat = categories.find((c) => c.id === prodCatId);
-      let imageList = prodImageUrl.trim() ? [prodImageUrl.trim()] : [];
-      if (prodFile) {
-        const uploadedUrl = await uploadFileToStorage('products', firebaseUser.uid, prodFile);
-        imageList = [uploadedUrl, ...imageList];
-      }
-      if (imageList.length === 0 && cat?.imageUrl) {
-        imageList = [cat.imageUrl];
-      }
+    setEditingProduct(p);
+    setLastSavedBanner(null);
+    setTab('add-product');
+  };
 
-      const payload = {
-        name: prodName.trim(),
-        description: prodDesc.trim(),
-        categoryId: prodCatId,
-        categoryName: cat?.name || 'Farm Products',
-        images: imageList,
-        price: Number(prodPrice),
-        mrp: prodMrp ? Number(prodMrp) : undefined,
-        unit: prodUnit,
-        stock: Number(prodStock),
-        minOrderQty: Number(prodMinQty || 1),
-        maxOrderQty: Number(prodMaxQty || Math.max(10, Number(prodStock))),
-        harvestDate: prodHarvest || undefined,
-        organic: prodOrganic,
-        state: prodState,
-        district: prodDistrict,
-        deliveryAvailable: prodDelivery,
-        status: isApproved ? ('active' as const) : ('draft' as const),
-      };
-
-      if (editingId) {
-        await updateProduct(editingId, payload);
-        pushToast('Product updated.', 'success');
-      } else {
-        await createProduct(
-          firebaseUser.uid,
-          store?.storeName || farmerProfile?.farmName || 'My Farm Store',
-          payload
-        );
-        pushToast(
-          isApproved
-            ? 'Product published to live marketplace.'
-            : 'Product saved as draft (publishes once farm is approved).',
-          'success'
-        );
-      }
-
-      resetProductForm();
-      await loadData();
-      void refreshCatalog();
-      setTab('products');
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Could not save product.', 'error');
-    } finally {
-      setSavingProd(false);
-    }
+  const handleProductSaved = async (
+    productId: string,
+    mode: 'created' | 'updated',
+    productName: string
+  ) => {
+    setEditingProduct(null);
+    setLastSavedBanner({ productId, name: productName, mode });
+    pushToast(
+      mode === 'created'
+        ? `"${productName}" published to the live marketplace.`
+        : `"${productName}" updated successfully.`,
+      'success'
+    );
+    await Promise.all([loadData(), refreshCatalog()]);
+    setProductViewFilter('all');
+    setTab('products');
   };
 
   const handleSaveStore = async (e: FormEvent) => {
@@ -320,8 +258,10 @@ export function FarmerDashboard({ initialTab = 'overview', navigate }: FarmerDas
 
   const navItems = [
     { id: 'overview', label: 'Overview', Icon: LayoutDashboard },
-    { id: 'products', label: `Manage Products (${products.length})`, Icon: Boxes },
-    { id: 'add-product', label: editingId ? 'Edit Product' : 'Add New Product', Icon: Plus },
+    { id: 'add-product', label: editingProduct ? 'Edit Product' : 'Add New Product', Icon: Plus },
+    { id: 'products', label: `My Products (${products.length})`, Icon: Boxes },
+    { id: 'active-products', label: `Active Products (${activeProductCount})`, Icon: PackageCheck },
+    { id: 'out-of-stock', label: `Out of Stock (${outOfStockCount})`, Icon: PackageX },
     { id: 'orders', label: `Seller Orders (${orders.length})`, Icon: ShoppingBag },
     { id: 'earnings', label: 'Earnings & Payouts', Icon: IndianRupee },
     { id: 'analytics', label: 'Sales Analytics', Icon: BarChart3 },
@@ -354,31 +294,34 @@ export function FarmerDashboard({ initialTab = 'overview', navigate }: FarmerDas
       </div>
 
       {!farmerProfile && !isAdmin ? (
-        <div className="mb-6 p-5 rounded-xl bg-harvest-50 border border-harvest-400/40 flex flex-wrap items-center justify-between gap-4">
-          <p className="text-sm text-charcoal-900">
-            Submit your farm KYC details so Admin can approve your store to sell live products.
-          </p>
+        <div className="mb-6 p-4 rounded-xl bg-mint-50 border border-border-hairline flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 text-fresh-600 shrink-0 mt-0.5" />
+            <p className="text-xs sm:text-sm text-charcoal-900">
+              You can publish and manage your products right away. Complete your farm profile to get the verified farm store badge.
+            </p>
+          </div>
           <button
             type="button"
             onClick={() => navigate({ page: 'register', roleType: 'farmer' })}
-            className="px-4 py-2 rounded-lg bg-forest-900 text-white text-xs font-semibold cursor-pointer"
+            className="px-4 py-2 rounded-lg bg-forest-900 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
           >
-            Complete Farm Registration
+            Complete Farm Profile
           </button>
         </div>
       ) : !isApproved && (
-        <div className={`mb-6 p-5 rounded-xl border text-sm ${
+        <div className={`mb-6 p-4 rounded-xl border text-xs sm:text-sm ${
           effectiveStatus === 'rejected' || effectiveStatus === 'suspended'
             ? 'bg-red-50 border-red-200 text-red-900'
-            : 'bg-harvest-50 border-harvest-400/40 text-charcoal-900'
+            : 'bg-mint-50 border-border-hairline text-charcoal-900'
         }`}>
-          <p className="font-semibold capitalize">Account Status: {effectiveStatus}</p>
+          <p className="font-semibold capitalize">Store Verification Status: {effectiveStatus}</p>
           <p className="text-xs mt-1">
             {effectiveStatus === 'pending'
-              ? 'Your farmer application is awaiting Admin verification. Product publishing and seller operations are locked until approved.'
+              ? 'You can add, publish, and manage your products immediately without waiting for admin approval. Store KYC verification is optional for the verified badge.'
               : effectiveStatus === 'rejected'
-                ? 'Your farmer verification was rejected. Please review Admin feedback or contact AgriMart support.'
-                : 'Your farmer account is currently suspended. Product publishing and seller operations are disabled.'}
+                ? 'Your store verification badge was rejected, but you may contact support. Review any Admin feedback below.'
+                : 'Your store verification is currently suspended. Contact AgriMart support for assistance.'}
           </p>
           {farmerProfile?.adminNote && (
             <p className="text-xs mt-1.5 font-medium">Admin note: {farmerProfile.adminNote}</p>
@@ -391,21 +334,46 @@ export function FarmerDashboard({ initialTab = 'overview', navigate }: FarmerDas
           <div className="px-3.5 py-2.5 mb-1 border-b border-white/10">
             <p className="text-xs font-semibold text-mint-100">Farmer Studio</p>
           </div>
-          {navItems.map(({ id, label, Icon }) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setTab(id)}
-              className={`w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-sm font-medium cursor-pointer transition-all duration-150 ${
-                tab === id
-                  ? 'bg-leaf-500 text-forest-950 font-semibold shadow-sm'
-                  : 'text-white/85 hover:bg-forest-800 hover:text-white'
-              }`}
-            >
-              <Icon className="w-4 h-4 shrink-0" />
-              <span className="truncate">{label}</span>
-            </button>
-          ))}
+          {navItems.map(({ id, label, Icon }) => {
+            const isSelected =
+              id === 'products'
+                ? tab === 'products' && productViewFilter === 'all'
+                : id === 'active-products'
+                  ? tab === 'products' && productViewFilter === 'active'
+                  : id === 'out-of-stock'
+                    ? tab === 'products' && productViewFilter === 'out-of-stock'
+                    : tab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => {
+                  if (id === 'products') {
+                    setProductViewFilter('all');
+                    setTab('products');
+                  } else if (id === 'active-products') {
+                    setProductViewFilter('active');
+                    setTab('products');
+                  } else if (id === 'out-of-stock') {
+                    setProductViewFilter('out-of-stock');
+                    setTab('products');
+                  } else if (id === 'add-product') {
+                    handleOpenAddProduct();
+                  } else {
+                    setTab(id);
+                  }
+                }}
+                className={`w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-sm font-medium cursor-pointer transition-all duration-150 ${
+                  isSelected
+                    ? 'bg-leaf-500 text-forest-950 font-semibold shadow-sm'
+                    : 'text-white/85 hover:bg-forest-800 hover:text-white'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span className="truncate">{label}</span>
+              </button>
+            );
+          })}
         </aside>
 
         <section className="min-w-0 space-y-6">
@@ -475,217 +443,74 @@ export function FarmerDashboard({ initialTab = 'overview', navigate }: FarmerDas
           )}
 
           {tab === 'products' && (
-            <div className="bg-white border border-border-hairline rounded-2xl p-6 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <h2 className="font-display text-xl font-bold">My Products & Inventory</h2>
-                <button
-                  type="button"
-                  disabled={!isApproved}
-                  onClick={() => {
-                    resetProductForm();
-                    setTab('add-product');
-                  }}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-forest-900 text-white text-xs font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-                >
-                  <Plus className="w-4 h-4" />
-                  Add Product
-                </button>
-              </div>
-
-              {products.length === 0 ? (
-                <p className="text-sm text-charcoal-500 py-8 text-center">
-                  You have not added any products yet.
-                </p>
-              ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm text-left">
-                    <thead className="text-xs text-charcoal-500 border-b border-border-hairline">
-                      <tr>
-                        <th className="py-2.5 pr-4">Product</th>
-                        <th className="py-2.5 pr-4">Price</th>
-                        <th className="py-2.5 pr-4">Stock</th>
-                        <th className="py-2.5 pr-4">Sold</th>
-                        <th className="py-2.5 pr-4">Status</th>
-                        <th className="py-2.5 text-right">Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-border-hairline">
-                      {products.map((p) => (
-                        <tr key={p.id}>
-                          <td className="py-3 pr-4">
-                            <div className="flex items-center gap-3">
-                              <SafeImage src={p.images[0]} alt={p.name} className="w-11 h-11 rounded-lg object-cover shrink-0 bg-canvas-50" />
-                              <div className="min-w-0">
-                                <p className="font-semibold text-charcoal-900 truncate max-w-[200px]">{p.name}</p>
-                                <p className="text-xs text-charcoal-500">{p.categoryName}</p>
-                              </div>
-                            </div>
-                          </td>
-                          <td className="py-3 pr-4 tabular-nums font-medium">₹{p.price} / {p.unit}</td>
-                          <td className="py-3 pr-4 tabular-nums">{p.stock}</td>
-                          <td className="py-3 pr-4 tabular-nums">{p.soldCount || 0}</td>
-                          <td className="py-3 pr-4">
-                            <button
-                              type="button"
-                              disabled={!isApproved}
-                              onClick={() =>
-                                void updateProduct(p.id, {
-                                  status: p.status === 'active' ? 'inactive' : 'active',
-                                }).then(() => {
-                                  void loadData();
-                                  void refreshCatalog();
-                                })
-                              }
-                              className="text-xs font-semibold capitalize text-forest-900 hover:underline cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                            >
-                              {p.status}
-                            </button>
-                          </td>
-                          <td className="py-3 text-right whitespace-nowrap">
-                            <button
-                              type="button"
-                              disabled={!isApproved}
-                              onClick={() => handleEditProduct(p)}
-                              className="p-2 text-charcoal-500 hover:text-forest-900 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
-                              aria-label="Edit product"
-                            >
-                              <Pencil className="w-4 h-4" />
-                            </button>
-                            <button
-                              type="button"
-                              disabled={!isApproved}
-                              onClick={() =>
-                                void deleteProduct(p.id).then(() => {
-                                  pushToast('Product deleted.', 'info');
-                                  void loadData();
-                                  void refreshCatalog();
-                                })
-                              }
-                              className="p-2 text-charcoal-500 hover:text-red-600 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
-                              aria-label="Delete product"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+            <div className="space-y-4">
+              {lastSavedBanner && (
+                <div className="p-4 rounded-2xl bg-mint-50 border border-leaf-500/40 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 text-sm text-forest-900">
+                    <CheckCircle2 className="w-5 h-5 text-fresh-600 shrink-0" />
+                    <span>
+                      <strong>{lastSavedBanner.name}</strong> has been{' '}
+                      {lastSavedBanner.mode === 'created'
+                        ? 'published to the marketplace.'
+                        : 'updated successfully.'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        navigate({ page: 'product', productId: lastSavedBanner.productId })
+                      }
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-forest-900 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      View in Marketplace
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleOpenAddProduct}
+                      className="px-3.5 py-1.5 rounded-lg bg-white border border-border-hairline text-forest-900 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                    >
+                      Add Another
+                    </button>
+                  </div>
                 </div>
               )}
+
+              <ProductManagementSection
+                products={products}
+                loading={loading}
+                viewFilter={productViewFilter}
+                onChangeViewFilter={setProductViewFilter}
+                onAddNew={handleOpenAddProduct}
+                onEdit={handleEditProduct}
+                onViewInMarketplace={(id) => navigate({ page: 'product', productId: id })}
+                onRefresh={async () => {
+                  await Promise.all([loadData(), refreshCatalog()]);
+                }}
+                onNotify={pushToast}
+              />
             </div>
           )}
 
           {tab === 'add-product' && (
-            <form onSubmit={(e) => void handleSaveProduct(e)} className="bg-white border border-border-hairline rounded-2xl p-6 space-y-4">
-              <div className="flex items-center justify-between">
-                <h2 className="font-display text-xl font-bold">
-                  {editingId ? 'Edit Product' : 'Add New Product'}
-                </h2>
-                {editingId && (
-                  <button type="button" onClick={resetProductForm} className="text-xs text-charcoal-500 hover:underline cursor-pointer">
-                    Cancel edit
-                  </button>
-                )}
-              </div>
-
-              {!isApproved && (
-                <div className="p-3 rounded-lg bg-harvest-50 border border-harvest-400/40 text-xs text-charcoal-900">
-                  Product publishing is locked until your farmer account status is <strong>approved</strong> (current status: <span className="capitalize">{effectiveStatus}</span>).
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-charcoal-700">Product Name</label>
-                  <input required value={prodName} onChange={(e) => setProdName(e.target.value)} placeholder="Organic Country Tomatoes" className="w-full px-3.5 py-2.5 rounded-lg border border-border-hairline text-sm" />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-charcoal-700">Category</label>
-                  <select value={prodCatId} onChange={(e) => setProdCatId(e.target.value)} className="w-full px-3.5 py-2.5 rounded-lg border border-border-hairline text-sm bg-white">
-                    {categories.filter((c) => c.active).map((c) => (
-                      <option key={c.id} value={c.id}>{c.name}</option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <label className="text-xs font-semibold text-charcoal-700">Description</label>
-                <textarea required rows={3} value={prodDesc} onChange={(e) => setProdDesc(e.target.value)} placeholder="Describe freshness, farming practice, aroma, and ideal uses..." className="w-full px-3.5 py-2.5 rounded-lg border border-border-hairline text-sm" />
-              </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-charcoal-700">Selling Price (₹)</label>
-                  <input required type="number" min={1} value={prodPrice} onChange={(e) => setProdPrice(e.target.value)} className="w-full px-3 py-2.5 rounded-lg border border-border-hairline text-sm tabular-nums" />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-charcoal-700">MRP (Optional)</label>
-                  <input type="number" min={0} value={prodMrp} onChange={(e) => setProdMrp(e.target.value)} className="w-full px-3 py-2.5 rounded-lg border border-border-hairline text-sm tabular-nums" />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-charcoal-700">Unit</label>
-                  <select value={prodUnit} onChange={(e) => setProdUnit(e.target.value)} className="w-full px-3 py-2.5 rounded-lg border border-border-hairline text-sm bg-white">
-                    {PRODUCT_UNITS.map((u) => <option key={u} value={u}>{u}</option>)}
-                  </select>
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-charcoal-700">Stock Qty</label>
-                  <input required type="number" min={0} value={prodStock} onChange={(e) => setProdStock(e.target.value)} className="w-full px-3 py-2.5 rounded-lg border border-border-hairline text-sm tabular-nums" />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-charcoal-700">Min Order Qty</label>
-                  <input required type="number" min={1} value={prodMinQty} onChange={(e) => setProdMinQty(e.target.value)} className="w-full px-3 py-2.5 rounded-lg border border-border-hairline text-sm tabular-nums" />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-charcoal-700">Max Order Qty</label>
-                  <input required type="number" min={1} value={prodMaxQty} onChange={(e) => setProdMaxQty(e.target.value)} className="w-full px-3 py-2.5 rounded-lg border border-border-hairline text-sm tabular-nums" />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-charcoal-700">Harvest Date</label>
-                  <input type="date" value={prodHarvest} onChange={(e) => setProdHarvest(e.target.value)} className="w-full px-3 py-2.5 rounded-lg border border-border-hairline text-sm" />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <select value={prodState} onChange={(e) => { setProdState(e.target.value); setProdDistrict(getDistrictsForState(e.target.value)[0] || ''); }} className="px-3.5 py-2.5 rounded-lg border border-border-hairline text-sm bg-white">
-                  {INDIAN_STATES.map((s) => <option key={s} value={s}>{s}</option>)}
-                </select>
-                <select value={prodDistrict} onChange={(e) => setProdDistrict(e.target.value)} className="px-3.5 py-2.5 rounded-lg border border-border-hairline text-sm bg-white">
-                  {getDistrictsForState(prodState).map((d) => <option key={d} value={d}>{d}</option>)}
-                </select>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-charcoal-700">Upload Image (Firebase Storage)</label>
-                  <input type="file" accept="image/jpeg,image/png,image/webp" onChange={(e) => setProdFile(e.target.files?.[0] || null)} className="w-full text-xs text-charcoal-700 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:bg-fresh-50 file:text-forest-900 file:font-semibold" />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-charcoal-700">Or Image URL (Optional)</label>
-                  <input value={prodImageUrl} onChange={(e) => setProdImageUrl(e.target.value)} placeholder="https://..." className="w-full px-3.5 py-2.5 rounded-lg border border-border-hairline text-sm" />
-                </div>
-              </div>
-
-              <div className="flex flex-wrap gap-6 pt-1 text-sm">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input type="checkbox" checked={prodOrganic} onChange={(e) => setProdOrganic(e.target.checked)} className="w-4 h-4 accent-forest-900" />
-                  Organic Certified / Natural
-                </label>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input type="checkbox" checked={prodDelivery} onChange={(e) => setProdDelivery(e.target.checked)} className="w-4 h-4 accent-forest-900" />
-                  Delivery Available
-                </label>
-              </div>
-
-              <button type="submit" disabled={savingProd || !isApproved} className="px-6 py-3 rounded-lg bg-forest-900 hover:bg-forest-800 text-white text-sm font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed">
-                {savingProd ? 'Saving...' : editingId ? 'Update Product' : 'Publish Product'}
-              </button>
-            </form>
+            <ProductFormSection
+              key={editingProduct?.id || 'new'}
+              sellerId={firebaseUser.uid}
+              store={store}
+              farmerProfile={farmerProfile}
+              fallbackFarmerName={profile?.fullName || firebaseUser.displayName || 'Local Farmer'}
+              categories={categories}
+              editingProduct={editingProduct}
+              onCancelEdit={() => {
+                setEditingProduct(null);
+                setTab('products');
+              }}
+              onSaved={(id, mode, productName) => {
+                void handleProductSaved(id, mode, productName);
+              }}
+              onNotify={pushToast}
+            />
           )}
 
           {tab === 'orders' && (

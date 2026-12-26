@@ -60,6 +60,13 @@ service cloud.firestore {
         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active';
     }
 
+    function isFarmerUser() {
+      return isVerified() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'farmer' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active';
+    }
+
     function isValidStr(val, minLen, maxLen) {
       return val is string && val.size() >= minLen && val.size() <= maxLen;
     }
@@ -190,15 +197,17 @@ service cloud.firestore {
           'reviewCount', 'soldCount', 'createdAt', 'updatedAt'
         ]) &&
         d.keys().hasOnly([
-          'sellerId', 'storeId', 'storeName', 'name', 'description',
-          'categoryId', 'categoryName', 'images', 'price', 'mrp', 'unit',
-          'stock', 'minOrderQty', 'maxOrderQty', 'harvestDate', 'organic',
-          'state', 'district', 'deliveryAvailable', 'status', 'rating',
-          'reviewCount', 'soldCount', 'createdAt', 'updatedAt'
+          'sellerId', 'storeId', 'storeName', 'farmerName', 'name', 'description',
+          'categoryId', 'categoryName', 'images', 'price', 'mrp', 'discountPercent',
+          'unit', 'stock', 'minOrderQty', 'maxOrderQty', 'harvestDate', 'expiryDate',
+          'farmingMethod', 'organic', 'state', 'district', 'village', 'pickupAddress',
+          'deliveryAvailable', 'status', 'rating', 'reviewCount', 'soldCount',
+          'createdAt', 'updatedAt'
         ]) &&
         isValidId(d.sellerId) &&
         isValidId(d.storeId) &&
         isValidStr(d.storeName, 2, 120) &&
+        isValidOptStr(d, 'farmerName', 120) &&
         isValidStr(d.name, 2, 140) &&
         isValidStr(d.description, 4, 1500) &&
         isValidStr(d.categoryId, 1, 80) &&
@@ -206,15 +215,20 @@ service cloud.firestore {
         isValidStringList(d, 'images', 8) &&
         isPosNum(d.price) && d.price <= 500000 &&
         (!('mrp' in d) || (isNonNegNum(d.mrp) && d.mrp <= 500000)) &&
+        (!('discountPercent' in d) || (isNonNegNum(d.discountPercent) && d.discountPercent <= 100)) &&
         isValidStr(d.unit, 1, 30) &&
         isNonNegNum(d.stock) && d.stock <= 1000000 &&
         isPosNum(d.minOrderQty) &&
         isPosNum(d.maxOrderQty) &&
         d.maxOrderQty >= d.minOrderQty &&
         isValidOptStr(d, 'harvestDate', 30) &&
+        isValidOptStr(d, 'expiryDate', 30) &&
+        (!('farmingMethod' in d) || d.farmingMethod in ['Organic', 'Natural', 'Conventional']) &&
         d.organic is bool &&
         isValidStr(d.state, 2, 80) &&
         isValidStr(d.district, 2, 80) &&
+        isValidOptStr(d, 'village', 120) &&
+        isValidOptStr(d, 'pickupAddress', 300) &&
         d.deliveryAvailable is bool &&
         d.status in ['active', 'draft', 'inactive'] &&
         isNonNegNum(d.rating) && d.rating <= 5 &&
@@ -725,26 +739,27 @@ service cloud.firestore {
           isAdmin() ||
           (
             incoming().sellerId == request.auth.uid &&
+            incoming().storeId == request.auth.uid &&
             incoming().rating == 0 &&
             incoming().reviewCount == 0 &&
             incoming().soldCount == 0 &&
-            (incoming().status == 'draft' || isApprovedFarmer())
+            isFarmerUser()
           )
         );
       allow update: if isValidId(productId) && isValidProduct(incoming()) && (
         isAdmin() ||
         (
-          isOwner(existing().sellerId) && isVerified() &&
+          isOwner(existing().sellerId) && isFarmerUser() &&
           incoming().sellerId == existing().sellerId &&
           incoming().storeId == existing().storeId &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          (incoming().status != 'active' || isApprovedFarmer()) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'description', 'categoryId', 'categoryName', 'images',
-            'price', 'mrp', 'unit', 'stock', 'minOrderQty', 'maxOrderQty',
-            'harvestDate', 'organic', 'state', 'district', 'deliveryAvailable',
-            'status', 'updatedAt'
+            'storeName', 'farmerName', 'name', 'description', 'categoryId',
+            'categoryName', 'images', 'price', 'mrp', 'discountPercent',
+            'unit', 'stock', 'minOrderQty', 'maxOrderQty', 'harvestDate',
+            'expiryDate', 'farmingMethod', 'organic', 'state', 'district',
+            'village', 'pickupAddress', 'deliveryAvailable', 'status', 'updatedAt'
           ])
         ) ||
         (
@@ -762,7 +777,7 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['rating', 'reviewCount', 'updatedAt'])
         )
       );
-      allow delete: if isValidId(productId) && (isAdmin() || (isOwner(existing().sellerId) && isVerified()));
+      allow delete: if isValidId(productId) && (isAdmin() || (isOwner(existing().sellerId) && isFarmerUser()));
     }
 
     match /carts/{userId} {

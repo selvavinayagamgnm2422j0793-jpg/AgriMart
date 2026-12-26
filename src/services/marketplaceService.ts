@@ -14,7 +14,13 @@ import {
   where,
   type DocumentData,
 } from 'firebase/firestore';
-import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
+import {
+  deleteObject,
+  getDownloadURL,
+  ref,
+  uploadBytes,
+  uploadBytesResumable,
+} from 'firebase/storage';
 import { auth, db, handleFirestoreError, OperationType, storage } from '../lib/firebase';
 import { DEFAULT_CATEGORIES } from '../constants/categories';
 import { AGRIMART_IMAGES } from '../constants/assets';
@@ -67,6 +73,48 @@ export async function uploadFileToStorage(
   const storageRef = ref(storage, `${folder}/${ownerId}/${safeName}`);
   await uploadBytes(storageRef, file, { contentType: file.type });
   return getDownloadURL(storageRef);
+}
+
+export async function uploadProductImageWithProgress(
+  ownerId: string,
+  file: File,
+  onProgress?: (percent: number) => void
+): Promise<string> {
+  const rand = Math.random().toString(36).slice(2, 6);
+  const safeName = `${Date.now()}_${rand}_${file.name.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+  const storageRef = ref(storage, `products/${ownerId}/${safeName}`);
+  const task = uploadBytesResumable(storageRef, file, {
+    contentType: file.type || 'image/jpeg',
+  });
+  return new Promise<string>((resolve, reject) => {
+    task.on(
+      'state_changed',
+      (snapshot) => {
+        if (onProgress && snapshot.totalBytes > 0) {
+          onProgress(Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100));
+        }
+      },
+      (err) => reject(err),
+      async () => {
+        try {
+          const url = await getDownloadURL(task.snapshot.ref);
+          resolve(url);
+        } catch (err) {
+          reject(err);
+        }
+      }
+    );
+  });
+}
+
+export async function deleteProductImageByUrl(url: string): Promise<void> {
+  if (!url || !url.includes('firebasestorage.googleapis.com')) return;
+  try {
+    const storageRef = ref(storage, url);
+    await deleteObject(storageRef);
+  } catch {
+    // Best-effort cleanup; ignore missing or external assets
+  }
 }
 
 // ------------------------------------------------------------------
@@ -423,28 +471,43 @@ export async function createProduct(
   data: Omit<Product, 'id' | 'sellerId' | 'storeId' | 'storeName' | 'rating' | 'reviewCount' | 'soldCount' | 'createdAt' | 'updatedAt'>
 ): Promise<string> {
   const id = makeSafeId('prod');
+  const cleanPrice = Number(data.price);
+  const cleanMrp = data.mrp && Number(data.mrp) > 0 ? Number(data.mrp) : undefined;
+  const computedDiscount =
+    cleanMrp && cleanMrp > cleanPrice && cleanPrice > 0
+      ? Math.min(100, Math.round(((cleanMrp - cleanPrice) / cleanMrp) * 100))
+      : 0;
   try {
     await setDoc(
       doc(db, 'products', id),
       stripUndefined({
         sellerId,
         storeId: sellerId,
-        storeName: storeName.slice(0, 120),
-        name: data.name.slice(0, 140),
-        description: data.description.slice(0, 1500),
+        storeName: storeName.trim().slice(0, 120) || 'Farm Direct Store',
+        farmerName: data.farmerName ? data.farmerName.trim().slice(0, 120) : undefined,
+        name: data.name.trim().slice(0, 140),
+        description: data.description.trim().slice(0, 1500),
         categoryId: data.categoryId.slice(0, 80),
         categoryName: data.categoryName.slice(0, 80),
         images: data.images.slice(0, 8),
-        price: Number(data.price),
-        mrp: data.mrp ? Number(data.mrp) : undefined,
+        price: cleanPrice,
+        mrp: cleanMrp,
+        discountPercent: computedDiscount,
         unit: data.unit.slice(0, 30),
-        stock: Number(data.stock),
-        minOrderQty: Number(data.minOrderQty || 1),
-        maxOrderQty: Number(data.maxOrderQty || Math.max(10, data.stock)),
+        stock: Math.max(0, Number(data.stock)),
+        minOrderQty: Math.max(1, Number(data.minOrderQty || 1)),
+        maxOrderQty: Math.max(
+          Math.max(1, Number(data.minOrderQty || 1)),
+          Number(data.maxOrderQty || Math.max(10, Number(data.stock || 1)))
+        ),
         harvestDate: data.harvestDate ? data.harvestDate.slice(0, 30) : undefined,
+        expiryDate: data.expiryDate ? data.expiryDate.slice(0, 30) : undefined,
+        farmingMethod: data.farmingMethod,
         organic: Boolean(data.organic),
         state: data.state.slice(0, 80),
         district: data.district.slice(0, 80),
+        village: data.village ? data.village.trim().slice(0, 120) : undefined,
+        pickupAddress: data.pickupAddress ? data.pickupAddress.trim().slice(0, 300) : undefined,
         deliveryAvailable: Boolean(data.deliveryAvailable),
         status: data.status,
         rating: 0,
@@ -465,6 +528,8 @@ export async function updateProduct(
   patch: Partial<
     Pick<
       Product,
+      | 'storeName'
+      | 'farmerName'
       | 'name'
       | 'description'
       | 'categoryId'
@@ -472,27 +537,51 @@ export async function updateProduct(
       | 'images'
       | 'price'
       | 'mrp'
+      | 'discountPercent'
       | 'unit'
       | 'stock'
       | 'minOrderQty'
       | 'maxOrderQty'
       | 'harvestDate'
+      | 'expiryDate'
+      | 'farmingMethod'
       | 'organic'
       | 'state'
       | 'district'
+      | 'village'
+      | 'pickupAddress'
       | 'deliveryAvailable'
       | 'status'
     >
   >
 ): Promise<void> {
+  const sanitized = stripUndefined({
+    ...patch,
+    ...(patch.storeName !== undefined ? { storeName: patch.storeName.trim().slice(0, 120) } : {}),
+    ...(patch.farmerName !== undefined ? { farmerName: patch.farmerName.trim().slice(0, 120) } : {}),
+    ...(patch.name !== undefined ? { name: patch.name.trim().slice(0, 140) } : {}),
+    ...(patch.description !== undefined ? { description: patch.description.trim().slice(0, 1500) } : {}),
+    ...(patch.images !== undefined ? { images: patch.images.slice(0, 8) } : {}),
+    ...(patch.village !== undefined ? { village: patch.village.trim().slice(0, 120) } : {}),
+    ...(patch.pickupAddress !== undefined ? { pickupAddress: patch.pickupAddress.trim().slice(0, 300) } : {}),
+    ...(patch.harvestDate !== undefined ? { harvestDate: patch.harvestDate.slice(0, 30) } : {}),
+    ...(patch.expiryDate !== undefined ? { expiryDate: patch.expiryDate.slice(0, 30) } : {}),
+    updatedAt: serverTimestamp(),
+  });
   try {
-    await updateDoc(
-      doc(db, 'products', productId),
-      stripUndefined({
-        ...patch,
-        updatedAt: serverTimestamp(),
-      })
-    );
+    await updateDoc(doc(db, 'products', productId), sanitized);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `products/${productId}`);
+  }
+}
+
+export async function updateProductStock(productId: string, stock: number): Promise<void> {
+  const nextStock = Math.max(0, Math.floor(Number(stock)));
+  try {
+    await updateDoc(doc(db, 'products', productId), {
+      stock: nextStock,
+      updatedAt: serverTimestamp(),
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `products/${productId}`);
   }

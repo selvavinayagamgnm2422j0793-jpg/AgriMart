@@ -1,6 +1,6 @@
 import { Heart, Leaf, ShoppingCart, Star } from 'lucide-react';
 import { useMarketplace } from '../context/MarketplaceContext';
-import type { Product } from '../types';
+import { computeDiscountPercent, type Product } from '../types';
 import { TiltCard3D } from './NaturalMotion';
 import { SafeImage } from './SafeImage';
 
@@ -14,16 +14,21 @@ export function ProductCard({ product, onOpenProduct, onOpenStore }: ProductCard
   const { addToCart, toggleWishlist, wishlist } = useMarketplace();
   const isSaved = wishlist.includes(product.id);
   const discountPct =
-    product.mrp && product.mrp > product.price
-      ? Math.round(((product.mrp - product.price) / product.mrp) * 100)
-      : 0;
+    product.discountPercent ?? computeDiscountPercent(product.price, product.mrp);
+
+  const methodLabel =
+    product.farmingMethod || (product.organic ? 'Organic' : undefined);
+  const farmerDisplay = product.farmerName || product.storeName;
+  const locationDisplay = product.village
+    ? `${product.village}, ${product.district}`
+    : `${product.district}, ${product.state}`;
 
   const availabilityLabel =
     product.stock <= 0
       ? 'Out of stock'
       : product.stock <= 5
-        ? `Only ${product.stock} left`
-        : 'In stock';
+        ? `Only ${product.stock} ${product.unit} left`
+        : `${product.stock} ${product.unit} available`;
 
   return (
     <TiltCard3D maxTilt={4.5}>
@@ -62,12 +67,20 @@ export function ProductCard({ product, onOpenProduct, onOpenStore }: ProductCard
         <div className="p-4 flex flex-col flex-1">
           <div className="flex items-center gap-1.5 text-xs text-charcoal-500 mb-1 truncate">
             <span className="truncate">{product.categoryName}</span>
-            {product.organic && (
+            {methodLabel && (
               <>
                 <span aria-hidden="true">·</span>
-                <span className="inline-flex items-center gap-1 text-fresh-600 font-semibold shrink-0">
-                  <Leaf className="w-3 h-3" />
-                  Organic
+                <span
+                  className={`inline-flex items-center gap-1 shrink-0 ${
+                    methodLabel === 'Organic'
+                      ? 'text-fresh-600 font-semibold'
+                      : methodLabel === 'Natural'
+                        ? 'text-forest-800 font-medium'
+                        : 'text-charcoal-500'
+                  }`}
+                >
+                  {methodLabel === 'Organic' && <Leaf className="w-3 h-3" />}
+                  {methodLabel}
                 </span>
               </>
             )}
@@ -81,20 +94,20 @@ export function ProductCard({ product, onOpenProduct, onOpenStore }: ProductCard
             {product.name}
           </button>
 
-          <div className="flex items-center gap-1.5 text-xs text-charcoal-500 mb-1.5">
+          <div className="flex items-center gap-1.5 text-xs text-charcoal-500 mb-1.5 min-w-0">
             {onOpenStore ? (
               <button
                 type="button"
                 onClick={() => onOpenStore(product.storeId)}
                 className="hover:text-forest-900 hover:underline truncate cursor-pointer font-medium"
               >
-                {product.storeName}
+                {farmerDisplay}
               </button>
             ) : (
-              <span className="truncate font-medium">{product.storeName}</span>
+              <span className="truncate font-medium">{farmerDisplay}</span>
             )}
             <span aria-hidden="true">·</span>
-            <span className="shrink-0">{product.district}</span>
+            <span className="truncate">{locationDisplay}</span>
           </div>
 
           <p

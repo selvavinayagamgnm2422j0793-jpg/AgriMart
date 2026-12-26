@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Filter, Search, X } from 'lucide-react';
+import { Filter, RefreshCw, Search, X } from 'lucide-react';
 import { ProductCard } from '../components/ProductCard';
 import { INDIAN_STATES } from '../constants/indiaLocations';
 import { useMarketplace } from '../context/MarketplaceContext';
@@ -13,7 +13,7 @@ interface CatalogPageProps {
 const PAGE_SIZE = 12;
 
 export function CatalogPage({ route, navigate }: CatalogPageProps) {
-  const { products, categories, loadingCatalog } = useMarketplace();
+  const { products, categories, loadingCatalog, refreshCatalog } = useMarketplace();
   const [search, setSearch] = useState(route.query || '');
   const [categoryId, setCategoryId] = useState(route.categoryId || '');
   const [stateFilter, setStateFilter] = useState(route.state || '');
@@ -83,6 +83,16 @@ export function CatalogPage({ route, navigate }: CatalogPageProps) {
         </div>
 
         <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => void refreshCatalog()}
+            disabled={loadingCatalog}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-border-hairline bg-white hover:bg-earth-50 text-xs font-semibold text-charcoal-900 cursor-pointer whitespace-nowrap disabled:opacity-50"
+            title="Refresh product listings from Firestore"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingCatalog ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
           <label className="text-xs font-medium text-charcoal-500" htmlFor="sort-select">
             Sort by
           </label>
