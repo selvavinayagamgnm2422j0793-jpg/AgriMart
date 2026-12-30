@@ -30,6 +30,7 @@ interface SignUploadResponse {
   allowedFormats: string;
   maxFileBytes: number;
   resourceType: 'image' | 'auto';
+  uploadParams?: Record<string, string | number>;
 }
 
 interface CloudinaryUploadJsonResponse {
@@ -148,16 +149,41 @@ export async function uploadImageToCloudinary(
     throw new Error('Server returned an incomplete upload signature. Please try again.');
   }
 
-  // 2. Upload file directly from browser to Cloudinary (bypasses Vercel serverless body size limits)
+  // 2. Upload file directly from browser to Cloudinary using the EXACT signed uploadParams
+  // returned by the server (guarantees zero parameter drift between signing and upload).
   const formData = new FormData();
   formData.append('file', file);
   formData.append('api_key', signData.apiKey);
-  formData.append('timestamp', String(signData.timestamp));
   formData.append('signature', signData.signature);
-  formData.append('folder', signData.folder);
-  formData.append('public_id', signData.publicId);
-  if (signData.allowedFormats) {
-    formData.append('allowed_formats', signData.allowedFormats);
+
+  const nonSignableKeys = new Set([
+    'file',
+    'api_key',
+    'cloud_name',
+    'resource_type',
+    'signature',
+  ]);
+
+  const signedEntries =
+    signData.uploadParams && typeof signData.uploadParams === 'object'
+      ? Object.entries(signData.uploadParams)
+      : Object.entries({
+          allowed_formats: signData.allowedFormats,
+          folder: signData.folder,
+          public_id: signData.publicId,
+          timestamp: signData.timestamp,
+        });
+
+  for (const [key, value] of signedEntries) {
+    if (
+      nonSignableKeys.has(key) ||
+      value === undefined ||
+      value === null ||
+      value === ''
+    ) {
+      continue;
+    }
+    formData.append(key, String(value));
   }
 
   return new Promise<ProductImageAsset>((resolve, reject) => {
@@ -189,11 +215,11 @@ export async function uploadImageToCloudinary(
       }
 
       if (xhr.status < 200 || xhr.status >= 300) {
-        reject(
-          new Error(
-            parsed.error?.message || `Failed to upload "${file.name}" (HTTP ${xhr.status}).`
-          )
-        );
+        const rawErr = parsed.error?.message || '';
+        const friendlyErr = rawErr.toLowerCase().includes('invalid signature')
+          ? 'Cloudinary rejected the upload signature. Verify CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET match your Cloudinary account in Vercel (with no extra quotes or spaces) and redeploy.'
+          : rawErr || `Failed to upload "${file.name}" (HTTP ${xhr.status}).`;
+        reject(new Error(friendlyErr));
         return;
       }
 

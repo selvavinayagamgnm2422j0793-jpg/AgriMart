@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { v2 as cloudinary } from 'cloudinary';
 
 export type CloudinaryUploadPurpose = 'product' | 'review' | 'verification';
 
@@ -28,6 +29,7 @@ export interface FirestoreUserAuthorization {
   profileExists: boolean;
   role: string;
   status: string;
+  farmerVerificationStatus: string;
   isAdmin: boolean;
 }
 
@@ -77,10 +79,30 @@ const MIME_TO_FORMAT: Record<string, string> = {
   'application/pdf': 'pdf',
 };
 
+const NON_SIGNABLE_PARAMS = new Set([
+  'file',
+  'api_key',
+  'cloud_name',
+  'resource_type',
+  'signature',
+]);
+
+function normalizeEnvValue(raw?: string): string {
+  const trimmed = (raw || '').trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      return trimmed.slice(1, -1).trim();
+    }
+  }
+  return trimmed;
+}
+
 export function getCloudinaryConfig(): CloudinaryConfig | null {
-  const cloudName = (process.env.CLOUDINARY_CLOUD_NAME || '').trim();
-  const apiKey = (process.env.CLOUDINARY_API_KEY || '').trim();
-  const apiSecret = (process.env.CLOUDINARY_API_SECRET || '').trim();
+  const cloudName = normalizeEnvValue(process.env.CLOUDINARY_CLOUD_NAME);
+  const apiKey = normalizeEnvValue(process.env.CLOUDINARY_API_KEY);
+  const apiSecret = normalizeEnvValue(process.env.CLOUDINARY_API_SECRET);
 
   if (!cloudName || !apiKey || !apiSecret) {
     return null;
@@ -228,7 +250,38 @@ export async function fetchFirestoreUserAuthorization(
     );
   }
 
-  return { profileExists, role, status, isAdmin };
+  let farmerVerificationStatus = '';
+  if (profileExists && role === 'farmer') {
+    try {
+      const farmerResp = await fetch(`${baseUrl}/farmerProfiles/${encodeURIComponent(user.uid)}`, {
+        method: 'GET',
+        headers,
+      });
+      if (farmerResp.ok) {
+        const farmerDoc = (await farmerResp.json()) as {
+          fields?: {
+            verificationStatus?: { stringValue?: string };
+          };
+        };
+        farmerVerificationStatus = (farmerDoc.fields?.verificationStatus?.stringValue || '')
+          .trim()
+          .toLowerCase();
+      } else if (farmerResp.status !== 404) {
+        throw new CloudinaryHttpError(
+          502,
+          'Unable to verify farmer approval status with Firestore right now. Please try again.'
+        );
+      }
+    } catch (err) {
+      if (err instanceof CloudinaryHttpError) throw err;
+      throw new CloudinaryHttpError(
+        502,
+        'Unable to verify farmer approval status with Firestore right now. Please try again.'
+      );
+    }
+  }
+
+  return { profileExists, role, status, farmerVerificationStatus, isAdmin };
 }
 
 export interface ValidatedUploadInput {
@@ -314,20 +367,54 @@ export function generateSafePublicIdLeaf(prefix: string): string {
 }
 
 /**
- * Signs Cloudinary upload/destroy parameters using SHA-1 as required by the
- * Cloudinary Signed REST API specification:
- * sort keys alphabetically, join with '&', append API secret directly, SHA-1 hex.
+ * Builds a clean map containing ONLY valid signable Cloudinary parameters
+ * (never file, api_key, cloud_name, resource_type, or signature) and signs it
+ * using the official Cloudinary Node.js SDK `cloudinary.utils.api_sign_request()`.
  */
+export function buildSignableCloudinaryParams(
+  rawParams: Record<string, string | number | readonly string[] | undefined | null>
+): Record<string, string | number> {
+  const clean: Record<string, string | number> = {};
+  for (const key of Object.keys(rawParams).sort()) {
+    if (NON_SIGNABLE_PARAMS.has(key)) continue;
+    const rawVal = rawParams[key];
+    if (rawVal === undefined || rawVal === null) continue;
+    const normalized = Array.isArray(rawVal)
+      ? rawVal.map((item) => String(item).trim()).filter(Boolean).join(',')
+      : typeof rawVal === 'number'
+        ? rawVal
+        : String(rawVal).trim();
+    if (normalized === '' || (typeof normalized === 'number' && !Number.isFinite(normalized))) {
+      continue;
+    }
+    clean[key] = normalized;
+  }
+  return clean;
+}
+
 export function signCloudinaryParams(
-  params: Record<string, string | number>,
-  apiSecret: string
+  params: Record<string, string | number | readonly string[] | undefined | null>,
+  apiSecret: string,
+  cloudName?: string,
+  apiKey?: string
 ): string {
-  const toSign = Object.keys(params)
-    .sort()
-    .filter((key) => params[key] !== undefined && params[key] !== '')
-    .map((key) => `${key}=${params[key]}`)
-    .join('&');
-  return crypto.createHash('sha1').update(`${toSign}${apiSecret}`).digest('hex');
+  const cleanSecret = normalizeEnvValue(apiSecret);
+  if (!cleanSecret) {
+    throw new CloudinaryHttpError(
+      503,
+      'Cloudinary API secret is missing on the server.'
+    );
+  }
+  if (cloudName && apiKey) {
+    cloudinary.config({
+      cloud_name: normalizeEnvValue(cloudName),
+      api_key: normalizeEnvValue(apiKey),
+      api_secret: cleanSecret,
+      secure: true,
+    });
+  }
+  const signable = buildSignableCloudinaryParams(params);
+  return cloudinary.utils.api_sign_request(signable, cleanSecret);
 }
 
 export function validateDeletePublicId(
@@ -371,6 +458,7 @@ export interface SignedUploadPayload {
   allowedFormats: string;
   maxFileBytes: number;
   resourceType: 'image' | 'auto';
+  uploadParams: Record<string, string | number>;
 }
 
 export async function createSignedCloudinaryUpload(
@@ -400,12 +488,16 @@ export async function createSignedCloudinaryUpload(
   const authz = await fetchFirestoreUserAuthorization(user);
 
   if (input.purpose === 'product') {
-    const isAuthorizedFarmer =
+    const isActiveFarmer =
       authz.profileExists && authz.role === 'farmer' && authz.status === 'active';
-    if (!authz.isAdmin && !isAuthorizedFarmer) {
+    const isApprovedFarmer =
+      isActiveFarmer && authz.farmerVerificationStatus === 'approved';
+    if (!authz.isAdmin && !isApprovedFarmer) {
       throw new CloudinaryHttpError(
         403,
-        'Only authorized active farmer accounts can upload product images.'
+        isActiveFarmer
+          ? 'Only admin-approved farmer accounts can upload product images. Please wait for your farm verification to be approved.'
+          : 'Only approved active farmer accounts can upload product images.'
       );
     }
   } else if (input.purpose === 'review') {
@@ -430,14 +522,19 @@ export async function createSignedCloudinaryUpload(
     input.purpose === 'verification' ? 'auto' : 'image';
   const timestamp = Math.floor(Date.now() / 1000);
 
+  // Exact map of signable upload parameters (excludes file, api_key, cloud_name, resource_type, signature)
+  const uploadParams = buildSignableCloudinaryParams({
+    allowed_formats: allowedFormats,
+    folder,
+    public_id: publicId,
+    timestamp,
+  });
+
   const signature = signCloudinaryParams(
-    {
-      allowed_formats: allowedFormats,
-      folder,
-      public_id: publicId,
-      timestamp,
-    },
-    config.apiSecret
+    uploadParams,
+    config.apiSecret,
+    config.cloudName,
+    config.apiKey
   );
 
   return {
@@ -452,6 +549,7 @@ export async function createSignedCloudinaryUpload(
     allowedFormats,
     maxFileBytes: MAX_IMAGE_FILE_BYTES,
     resourceType,
+    uploadParams,
   };
 }
 
@@ -480,12 +578,15 @@ export async function deleteCloudinaryAsset(
   const { publicId } = validateDeletePublicId(bodyObj.publicId, user.uid, authz.isAdmin);
 
   const timestamp = Math.floor(Date.now() / 1000);
+  const destroyParams = buildSignableCloudinaryParams({
+    public_id: publicId,
+    timestamp,
+  });
   const signature = signCloudinaryParams(
-    {
-      public_id: publicId,
-      timestamp,
-    },
-    config.apiSecret
+    destroyParams,
+    config.apiSecret,
+    config.cloudName,
+    config.apiKey
   );
 
   const formBody = new URLSearchParams({
