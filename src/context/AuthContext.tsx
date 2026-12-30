@@ -21,7 +21,17 @@ import {
 } from 'firebase/auth';
 import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { assertOnlineForAuth } from '../lib/authErrors';
 import { auth, db, googleProvider } from '../lib/firebase';
+import {
+  clearPendingRegistration,
+  getPendingRegistration,
+  normalizeRegisterRole,
+  savePendingRegistration,
+  type PendingDeliveryDetails,
+  type PendingFarmerDetails,
+  type PendingRegistration,
+} from '../lib/pendingRegistration';
 import {
   ADMIN_BOOTSTRAP_EMAIL,
   type UserProfile,
@@ -94,7 +104,11 @@ interface AuthContextValue {
     email: string,
     password: string,
     phone: string,
-    roleType: Exclude<UserRole, 'admin'>
+    roleType: Exclude<UserRole, 'admin'>,
+    pendingDetails?: {
+      farmer?: PendingFarmerDetails;
+      delivery?: PendingDeliveryDetails;
+    }
   ) => Promise<{ user: User; needsEmailVerification: boolean }>;
   resetPassword: (email: string) => Promise<void>;
   refreshProfile: () => Promise<void>;
@@ -110,6 +124,110 @@ interface ResolvedAccount {
   farmerStatus: VerificationStatus | null;
   deliveryStatus: VerificationStatus | null;
   issue: AuthIssue;
+}
+
+async function ensureRoleSubdocsFromPending(
+  fbUser: User,
+  verifiedRole: UserRole,
+  pending: PendingRegistration | null
+): Promise<boolean> {
+  if (!fbUser.emailVerified || !pending) return false;
+
+  if (verifiedRole === 'farmer' && pending.farmer) {
+    const fRef = doc(db, 'farmerProfiles', fbUser.uid);
+    const sRef = doc(db, 'stores', fbUser.uid);
+    const [fSnap, sSnap] = await Promise.all([
+      withTimeout(getDoc(fRef), FIRESTORE_OP_TIMEOUT_MS, 'checking farmer profile'),
+      withTimeout(getDoc(sRef), FIRESTORE_OP_TIMEOUT_MS, 'checking farmer store'),
+    ]);
+    const validPin = /^\d{6}$/.test(pending.farmer.pinCode);
+    const safeMobile = (pending.phone || fbUser.phoneNumber || '').trim();
+    if (
+      !fSnap.exists() &&
+      validPin &&
+      safeMobile.length >= 7 &&
+      pending.farmer.farmName.length >= 2 &&
+      pending.farmer.farmAddress.length >= 4 &&
+      pending.farmer.village.length >= 1
+    ) {
+      await withTimeout(
+        setDoc(fRef, {
+          userId: fbUser.uid,
+          fullName: (pending.fullName || fbUser.displayName || 'Farmer').slice(0, 120),
+          email: (fbUser.email || pending.email).slice(0, 160),
+          mobile: safeMobile.slice(0, 20),
+          farmName: pending.farmer.farmName.slice(0, 120),
+          farmAddress: pending.farmer.farmAddress.slice(0, 300),
+          state: pending.farmer.state.slice(0, 80),
+          district: pending.farmer.district.slice(0, 80),
+          village: pending.farmer.village.slice(0, 80),
+          pinCode: pending.farmer.pinCode,
+          farmType: pending.farmer.farmType.slice(0, 60),
+          ...(pending.farmer.documentName
+            ? { documentName: pending.farmer.documentName.slice(0, 160) }
+            : {}),
+          verificationStatus: 'pending',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+        FIRESTORE_OP_TIMEOUT_MS,
+        'creating farmer profile'
+      );
+    }
+    if (!sSnap.exists() && pending.farmer.farmName.length >= 2) {
+      await withTimeout(
+        setDoc(sRef, {
+          sellerId: fbUser.uid,
+          storeName: pending.farmer.farmName.slice(0, 120),
+          ownerName: (pending.fullName || fbUser.displayName || 'Farmer').slice(0, 120),
+          description: `${pending.farmer.farmType} located in ${pending.farmer.village}, ${pending.farmer.district}, ${pending.farmer.state}.`.slice(0, 600),
+          state: pending.farmer.state.slice(0, 80),
+          district: pending.farmer.district.slice(0, 80),
+          village: pending.farmer.village.slice(0, 80),
+          farmType: pending.farmer.farmType.slice(0, 60),
+          approved: false,
+          rating: 0,
+          productCount: 0,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+        FIRESTORE_OP_TIMEOUT_MS,
+        'creating farmer store'
+      );
+    }
+    return true;
+  }
+
+  if (verifiedRole === 'delivery' && pending.delivery) {
+    const dRef = doc(db, 'deliveryPartners', fbUser.uid);
+    const dSnap = await withTimeout(
+      getDoc(dRef),
+      FIRESTORE_OP_TIMEOUT_MS,
+      'checking delivery partner profile'
+    );
+    const safePhone = (pending.phone || fbUser.phoneNumber || '').trim();
+    if (!dSnap.exists() && safePhone.length >= 7) {
+      await withTimeout(
+        setDoc(dRef, {
+          userId: fbUser.uid,
+          fullName: (pending.fullName || fbUser.displayName || 'Delivery Partner').slice(0, 120),
+          phone: safePhone.slice(0, 20),
+          vehicleType: pending.delivery.vehicleType.slice(0, 40),
+          state: pending.delivery.state.slice(0, 80),
+          district: pending.delivery.district.slice(0, 80),
+          verificationStatus: 'pending',
+          isAvailable: true,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+        FIRESTORE_OP_TIMEOUT_MS,
+        'creating delivery partner profile'
+      );
+    }
+    return true;
+  }
+
+  return verifiedRole === 'customer';
 }
 
 async function resolveAccountFromFirestore(
@@ -203,6 +321,53 @@ async function resolveAccountFromFirestore(
         deliveryStatus: null,
         issue: null,
       };
+    }
+
+    const pending = getPendingRegistration(fbUser.email, fbUser.uid);
+    if (pending && fbUser.emailVerified) {
+      const safeRole = normalizeRegisterRole(pending.role);
+      const pendingProfile: UserProfile = {
+        uid: fbUser.uid,
+        fullName: (
+          pending.fullName ||
+          fbUser.displayName ||
+          fbUser.email?.split('@')[0] ||
+          'AgriMart User'
+        ).slice(0, 120),
+        email: (fbUser.email || pending.email).slice(0, 160),
+        phone: (pending.phone || fbUser.phoneNumber || '').slice(0, 20),
+        role: safeRole,
+        status: 'active',
+      };
+      try {
+        await withTimeout(
+          setDoc(userRef, {
+            ...pendingProfile,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+          FIRESTORE_OP_TIMEOUT_MS,
+          'completing verified user profile'
+        );
+        await ensureRoleSubdocsFromPending(fbUser, safeRole, pending);
+        clearPendingRegistration(fbUser.email);
+        return {
+          profile: pendingProfile,
+          role: safeRole,
+          farmerStatus: safeRole === 'farmer' ? 'pending' : null,
+          deliveryStatus: safeRole === 'delivery' ? 'pending' : null,
+          issue: null,
+        };
+      } catch (err) {
+        console.warn('Could not finish pending verified registration:', err);
+        return {
+          profile: null,
+          role: null,
+          farmerStatus: null,
+          deliveryStatus: null,
+          issue: err instanceof TimeoutError ? 'timeout' : 'missing_profile',
+        };
+      }
     }
 
     if (options.allowCreateCustomerOnMissing && fbUser.emailVerified) {
@@ -334,6 +499,8 @@ async function resolveAccountFromFirestore(
   let farmerStatus: VerificationStatus | null = null;
   let deliveryStatus: VerificationStatus | null = null;
 
+  const pendingForSubdoc = getPendingRegistration(fbUser.email, fbUser.uid);
+
   if (verifiedRole === 'farmer') {
     try {
       const fSnap = await withTimeout(
@@ -341,9 +508,15 @@ async function resolveAccountFromFirestore(
         FIRESTORE_OP_TIMEOUT_MS,
         'loading farmer profile'
       );
-      farmerStatus = fSnap.exists()
-        ? normalizeVerificationStatus(fSnap.data().verificationStatus)
-        : 'pending';
+      if (!fSnap.exists() && pendingForSubdoc?.role === 'farmer' && pendingForSubdoc.farmer) {
+        await ensureRoleSubdocsFromPending(fbUser, 'farmer', pendingForSubdoc);
+        clearPendingRegistration(fbUser.email);
+        farmerStatus = 'pending';
+      } else {
+        farmerStatus = fSnap.exists()
+          ? normalizeVerificationStatus(fSnap.data().verificationStatus)
+          : 'pending';
+      }
     } catch {
       // Farmer profile lookup error must not block the entire app or auto-approve.
       farmerStatus = 'pending';
@@ -355,9 +528,15 @@ async function resolveAccountFromFirestore(
         FIRESTORE_OP_TIMEOUT_MS,
         'loading delivery profile'
       );
-      deliveryStatus = dSnap.exists()
-        ? normalizeVerificationStatus(dSnap.data().verificationStatus)
-        : 'pending';
+      if (!dSnap.exists() && pendingForSubdoc?.role === 'delivery' && pendingForSubdoc.delivery) {
+        await ensureRoleSubdocsFromPending(fbUser, 'delivery', pendingForSubdoc);
+        clearPendingRegistration(fbUser.email);
+        deliveryStatus = 'pending';
+      } else {
+        deliveryStatus = dSnap.exists()
+          ? normalizeVerificationStatus(dSnap.data().verificationStatus)
+          : 'pending';
+      }
     } catch {
       deliveryStatus = 'pending';
     }
@@ -479,6 +658,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setRoleLoading(true);
     setAuthIssue(null);
     try {
+      assertOnlineForAuth();
       const cred = await signInWithPopup(auth, googleProvider);
       const res = await resolveAccountFromFirestore(cred.user, {
         allowCreateCustomerOnMissing: false,
@@ -509,6 +689,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setRoleLoading(true);
       setAuthIssue(null);
       try {
+        assertOnlineForAuth();
         const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
         const res = await resolveAccountFromFirestore(cred.user, {
           allowCreateCustomerOnMissing: false,
@@ -537,16 +718,32 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const registerRoleWithGoogle = useCallback(
     async (roleType: Exclude<UserRole, 'admin'>): Promise<UserProfile> => {
+      const safeRole = normalizeRegisterRole(roleType);
       manualFlowRef.current = true;
       setRoleLoading(true);
       try {
+        assertOnlineForAuth();
         const cred = await signInWithPopup(auth, googleProvider);
         const fbUser = cred.user;
         const userRef = doc(db, 'users', fbUser.uid);
-        const existingSnap = await getDoc(userRef);
+        const existingSnap = await withTimeout(
+          getDoc(userRef),
+          FIRESTORE_OP_TIMEOUT_MS,
+          'checking existing account'
+        );
 
         if (existingSnap.exists()) {
           const existing = existingSnap.data() as UserProfile;
+          const existingRole =
+            typeof existing.role === 'string'
+              ? existing.role.trim().toLowerCase()
+              : 'customer';
+          if (existingRole !== safeRole && existingRole !== 'admin') {
+            await signOut(auth).catch(() => {});
+            throw new Error(
+              `This Google account is already registered as a ${existingRole}. Duplicate accounts with a different role are not allowed. Please sign in on the Login page.`
+            );
+          }
           const res = await resolveAccountFromFirestore(fbUser, {
             allowCreateCustomerOnMissing: false,
           });
@@ -558,7 +755,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           fbUser.emailVerified &&
           fbUser.email?.toLowerCase() === ADMIN_BOOTSTRAP_EMAIL.toLowerCase();
 
-        const assignedRole: UserRole = isBootstrapAdmin ? 'admin' : roleType;
+        const assignedRole: UserRole = isBootstrapAdmin ? 'admin' : safeRole;
         const newProfile: UserProfile = {
           uid: fbUser.uid,
           fullName: (fbUser.displayName || fbUser.email?.split('@')[0] || 'AgriMart User').slice(0, 120),
@@ -567,11 +764,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           role: assignedRole,
           status: 'active',
         };
-        await setDoc(userRef, {
-          ...newProfile,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        await withTimeout(
+          setDoc(userRef, {
+            ...newProfile,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+          FIRESTORE_OP_TIMEOUT_MS,
+          'creating user profile'
+        );
         applyResolved(fbUser, {
           profile: newProfile,
           role: assignedRole,
@@ -595,31 +796,65 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       email: string,
       password: string,
       phone: string,
-      roleType: Exclude<UserRole, 'admin'>
+      roleType: Exclude<UserRole, 'admin'>,
+      pendingDetails?: {
+        farmer?: PendingFarmerDetails;
+        delivery?: PendingDeliveryDetails;
+      }
     ) => {
+      const safeRole = normalizeRegisterRole(roleType);
+      const cleanEmail = email.trim().toLowerCase();
+      const cleanName = fullName.trim().slice(0, 120);
+      const cleanPhone = phone.trim().slice(0, 20);
+
       manualFlowRef.current = true;
       try {
-        const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
-        await updateProfile(cred.user, { displayName: fullName.trim() });
+        assertOnlineForAuth();
+        const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+
+        // Store non-sensitive registration details (never password) so email-verified
+        // sign-in completes users/{uid} and farmer/delivery sub-docs reliably.
+        savePendingRegistration({
+          uid: cred.user.uid,
+          email: cleanEmail,
+          fullName: cleanName,
+          phone: cleanPhone,
+          role: safeRole,
+          farmer: pendingDetails?.farmer,
+          delivery: pendingDetails?.delivery,
+        });
+
+        try {
+          await updateProfile(cred.user, { displayName: cleanName });
+        } catch {
+          // non-blocking
+        }
 
         if (cred.user.emailVerified) {
-          await setDoc(doc(db, 'users', cred.user.uid), {
-            uid: cred.user.uid,
-            fullName: fullName.trim().slice(0, 120),
-            email: email.trim().slice(0, 160),
-            phone: phone.trim().slice(0, 20),
-            role: roleType, // Never allows 'admin'
-            status: 'active',
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
+          await withTimeout(
+            setDoc(doc(db, 'users', cred.user.uid), {
+              uid: cred.user.uid,
+              fullName: cleanName,
+              email: cleanEmail,
+              phone: cleanPhone,
+              role: safeRole, // Never allows 'admin'
+              status: 'active',
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            }),
+            FIRESTORE_OP_TIMEOUT_MS,
+            'creating user profile'
+          );
+          if (safeRole === 'customer') {
+            clearPendingRegistration(cleanEmail);
+          }
           return { user: cred.user, needsEmailVerification: false };
         }
 
         try {
           await sendEmailVerification(cred.user);
-        } catch {
-          // non-blocking
+        } catch (verifyErr) {
+          console.warn('Email verification dispatch delayed:', verifyErr);
         }
         return { user: cred.user, needsEmailVerification: true };
       } finally {
@@ -636,6 +871,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const resetPassword = useCallback(async (email: string) => {
+    assertOnlineForAuth();
     await sendPasswordResetEmail(auth, email.trim());
   }, []);
 

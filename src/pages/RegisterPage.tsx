@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -13,6 +13,13 @@ import {
 import { FARM_TYPES, getDistrictsForState, INDIAN_STATES } from '../constants/indiaLocations';
 import { useAuth } from '../context/AuthContext';
 import { useMarketplace } from '../context/MarketplaceContext';
+import { formatFirebaseAuthError } from '../lib/authErrors';
+import {
+  clearPendingRegistration,
+  normalizeRegisterRole,
+  savePendingRegistration,
+  type SelfRegisterRole,
+} from '../lib/pendingRegistration';
 import {
   submitDeliveryPartnerApplication,
   submitFarmerApplication,
@@ -21,14 +28,16 @@ import {
 import type { AppRoute } from '../types';
 
 interface RegisterPageProps {
-  initialRole?: 'customer' | 'farmer' | 'delivery';
+  initialRole?: SelfRegisterRole;
   navigate: (next: AppRoute, replace?: boolean) => void;
 }
 
 export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPageProps) {
   const { registerRoleWithEmail, registerRoleWithGoogle, logout } = useAuth();
   const { pushToast } = useMarketplace();
-  const [roleType, setRoleType] = useState<'customer' | 'farmer' | 'delivery'>(initialRole);
+  const [roleType, setRoleType] = useState<SelfRegisterRole>(() =>
+    normalizeRegisterRole(initialRole)
+  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [completedMsg, setCompletedMsg] = useState('');
@@ -55,18 +64,111 @@ export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPag
 
   const districts = getDistrictsForState(state);
 
+  // Keep selected role synchronized with URL query parameter (`?role=...`)
+  useEffect(() => {
+    const normalized = normalizeRegisterRole(initialRole);
+    setRoleType(normalized);
+  }, [initialRole]);
+
+  const handleSelectRole = (nextRole: SelfRegisterRole) => {
+    const normalized = normalizeRegisterRole(nextRole);
+    setRoleType(normalized);
+    setError('');
+    navigate({ page: 'register', roleType: normalized }, true);
+  };
+
   const handleStateChange = (nextState: string) => {
     setState(nextState);
     const list = getDistrictsForState(nextState);
     setDistrict(list[0] || '');
   };
 
+  const validateRoleFields = (
+    targetRole: SelfRegisterRole,
+    mode: 'email' | 'google'
+  ): string | null => {
+    const cleanPhone = phone.trim();
+    if (mode === 'email') {
+      if (fullName.trim().length < 2) {
+        return 'Please enter your full name (at least 2 characters).';
+      }
+      if (cleanPhone.length < 7) {
+        return 'Please enter a valid mobile number (at least 7 digits).';
+      }
+      if (!email.trim().includes('@')) {
+        return 'Please enter a valid email address.';
+      }
+      if (password.length < 6) {
+        return 'Password must be at least 6 characters long.';
+      }
+    }
+
+    if (targetRole === 'farmer') {
+      if (farmName.trim().length < 2) {
+        return 'Please enter your Farm / Store Name before registering as a Farmer.';
+      }
+      if (farmAddress.trim().length < 4) {
+        return 'Please enter your Farm Address (at least 4 characters).';
+      }
+      if (village.trim().length < 1) {
+        return 'Please enter your Village / Town.';
+      }
+      if (!/^\d{6}$/.test(pinCode.trim())) {
+        return 'Please enter a valid 6-digit Indian PIN code.';
+      }
+      if (mode === 'google' && cleanPhone.length > 0 && cleanPhone.length < 7) {
+        return 'Please enter a valid mobile number (at least 7 digits).';
+      }
+    }
+
+    if (targetRole === 'delivery') {
+      if (mode === 'google' && cleanPhone.length < 7) {
+        return 'Please enter your mobile number (at least 7 digits) before registering as a Delivery Partner.';
+      }
+    }
+
+    return null;
+  };
+
   const handleGoogleRegister = async () => {
     setError('');
+    const validatedRole = normalizeRegisterRole(roleType);
+    const validationErr = validateRoleFields(validatedRole, 'google');
+    if (validationErr) {
+      setError(validationErr);
+      return;
+    }
+
     setLoading(true);
     try {
-      const p = await registerRoleWithGoogle(roleType);
-      if (roleType === 'farmer' && farmName.trim()) {
+      const p = await registerRoleWithGoogle(validatedRole);
+
+      if (validatedRole === 'farmer') {
+        const farmerPayload = {
+          farmName: farmName.trim(),
+          farmAddress: farmAddress.trim(),
+          state,
+          district,
+          village: village.trim(),
+          pinCode: pinCode.trim(),
+          farmType,
+          documentName: docFile?.name,
+        };
+        const safePhone = (phone.trim() || p.phone || '').trim();
+        if (safePhone.length < 7) {
+          throw new Error('Please enter your mobile number (at least 7 digits) to complete Farmer registration.');
+        }
+
+        // Persist pending details until both farmerProfiles/{uid} and stores/{uid} succeed
+        savePendingRegistration({
+          uid: p.uid,
+          email: p.email,
+          fullName: fullName.trim() || p.fullName,
+          phone: safePhone,
+          role: 'farmer',
+          farmer: farmerPayload,
+        });
+
         let documentUrl: string | undefined;
         if (docFile) {
           try {
@@ -76,41 +178,51 @@ export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPag
           }
         }
         await submitFarmerApplication(p.uid, p.email, {
-          fullName: fullName || p.fullName,
-          mobile: phone || p.phone || '9000000000',
-          farmName,
-          farmAddress: farmAddress || `${village || district}, ${state}`,
+          fullName: fullName.trim() || p.fullName,
+          mobile: safePhone,
+          farmName: farmerPayload.farmName,
+          farmAddress: farmerPayload.farmAddress,
           state,
           district,
-          village: village || district,
-          pinCode: /^\d{6}$/.test(pinCode) ? pinCode : '600001',
+          village: farmerPayload.village,
+          pinCode: farmerPayload.pinCode,
           farmType,
           documentName: docFile?.name,
           documentUrl,
         });
-      } else if (roleType === 'delivery' && phone.trim()) {
+        clearPendingRegistration(p.email);
+      } else if (validatedRole === 'delivery') {
+        const safePhone = (phone.trim() || p.phone || '').trim();
+        savePendingRegistration({
+          uid: p.uid,
+          email: p.email,
+          fullName: fullName.trim() || p.fullName,
+          phone: safePhone,
+          role: 'delivery',
+          delivery: { vehicleType, state, district },
+        });
         await submitDeliveryPartnerApplication(p.uid, {
-          fullName: fullName || p.fullName,
-          phone,
+          fullName: fullName.trim() || p.fullName,
+          phone: safePhone,
           vehicleType,
           state,
           district,
         });
+        clearPendingRegistration(p.email);
       }
 
       // Send all users through the same common login page after registration
       await logout();
       setCompletedMsg(
-        roleType === 'farmer'
+        validatedRole === 'farmer'
           ? 'Your Farmer account application has been created and is pending Admin approval. Sign in on the common login page to view your status.'
-          : roleType === 'delivery'
+          : validatedRole === 'delivery'
             ? 'Your Delivery Partner account application has been created and is pending Admin approval. Sign in on the common login page to view your status.'
             : 'Your Customer account is ready. Please sign in on the common login page.'
       );
       pushToast('Registration submitted successfully.', 'success');
     } catch (err) {
-      const raw = err instanceof Error ? err.message : 'Google registration failed.';
-      setError(raw);
+      setError(formatFirebaseAuthError(err, 'google'));
     } finally {
       setLoading(false);
     }
@@ -119,10 +231,34 @@ export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPag
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError('');
-    if (roleType === 'farmer' && !/^\d{6}$/.test(pinCode)) {
-      setError('Please enter a valid 6-digit Indian PIN code.');
+    const validatedRole = normalizeRegisterRole(roleType);
+    const validationErr = validateRoleFields(validatedRole, 'email');
+    if (validationErr) {
+      setError(validationErr);
       return;
     }
+
+    // Keep URL role query synchronized with validated selected role
+    navigate({ page: 'register', roleType: validatedRole }, true);
+
+    const farmerDetails =
+      validatedRole === 'farmer'
+        ? {
+            farmName: farmName.trim(),
+            farmAddress: farmAddress.trim(),
+            state,
+            district,
+            village: village.trim(),
+            pinCode: pinCode.trim(),
+            farmType,
+            documentName: docFile?.name,
+          }
+        : undefined;
+
+    const deliveryDetails =
+      validatedRole === 'delivery'
+        ? { vehicleType, state, district }
+        : undefined;
 
     setLoading(true);
     try {
@@ -131,11 +267,12 @@ export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPag
         email,
         password,
         phone,
-        roleType
+        validatedRole,
+        { farmer: farmerDetails, delivery: deliveryDetails }
       );
 
       if (!needsEmailVerification) {
-        if (roleType === 'farmer') {
+        if (validatedRole === 'farmer' && farmerDetails) {
           let documentUrl: string | undefined;
           if (docFile) {
             try {
@@ -144,27 +281,29 @@ export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPag
               // optional
             }
           }
-          await submitFarmerApplication(user.uid, email, {
-            fullName,
-            mobile: phone,
-            farmName,
-            farmAddress,
+          await submitFarmerApplication(user.uid, email.trim().toLowerCase(), {
+            fullName: fullName.trim(),
+            mobile: phone.trim(),
+            farmName: farmerDetails.farmName,
+            farmAddress: farmerDetails.farmAddress,
             state,
             district,
-            village,
-            pinCode,
+            village: farmerDetails.village,
+            pinCode: farmerDetails.pinCode,
             farmType,
             documentName: docFile?.name,
             documentUrl,
           });
-        } else if (roleType === 'delivery') {
+          clearPendingRegistration(email);
+        } else if (validatedRole === 'delivery' && deliveryDetails) {
           await submitDeliveryPartnerApplication(user.uid, {
-            fullName,
-            phone,
+            fullName: fullName.trim(),
+            phone: phone.trim(),
             vehicleType,
             state,
             district,
           });
+          clearPendingRegistration(email);
         }
       }
 
@@ -172,25 +311,20 @@ export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPag
       await logout();
       setCompletedMsg(
         needsEmailVerification
-          ? 'Account created! A verification email has been sent to your inbox. Please verify your email, then sign in through the common login page.'
-          : roleType === 'farmer'
+          ? validatedRole === 'farmer'
+            ? 'Farmer account created! A verification email has been sent to your inbox. Once you verify your email and sign in, your farm application will be submitted for Admin approval automatically.'
+            : validatedRole === 'delivery'
+              ? 'Delivery Partner account created! A verification email has been sent to your inbox. Once you verify your email and sign in, your application will be submitted for Admin approval automatically.'
+              : 'Account created! A verification email has been sent to your inbox. Please verify your email, then sign in through the common login page.'
+          : validatedRole === 'farmer'
             ? 'Farmer application submitted for Admin review. Sign in on the common login page to track verification.'
-            : roleType === 'delivery'
+            : validatedRole === 'delivery'
               ? 'Delivery partner application submitted for Admin review. Sign in on the common login page.'
               : 'Account created! Sign in on the common login page to start shopping.'
       );
       pushToast('Account created successfully.', 'success');
     } catch (err) {
-      const raw = err instanceof Error ? err.message : 'Registration failed.';
-      if (raw.includes('auth/operation-not-allowed')) {
-        setError(
-          'Email/Password registration is not enabled yet in Firebase Console. Please use Register with Google below.'
-        );
-      } else if (raw.includes('auth/email-already-in-use')) {
-        setError('An account with this email already exists. Please sign in on the common login page.');
-      } else {
-        setError(raw);
-      }
+      setError(formatFirebaseAuthError(err, 'register'));
     } finally {
       setLoading(false);
     }
@@ -250,10 +384,7 @@ export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPag
             <button
               key={id}
               type="button"
-              onClick={() => {
-                setRoleType(id as typeof roleType);
-                setError('');
-              }}
+              onClick={() => handleSelectRole(id as SelfRegisterRole)}
               className={`p-4 rounded-xl border text-left transition-colors cursor-pointer ${
                 roleType === id
                   ? 'border-forest-900 bg-fresh-50'

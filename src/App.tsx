@@ -191,7 +191,6 @@ function AgriMartShell() {
       case 'register':
         return (
           <RegisterPage
-            key={route.roleType || 'customer'}
             initialRole={route.roleType}
             navigate={navigate}
           />

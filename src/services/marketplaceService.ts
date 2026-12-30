@@ -375,44 +375,55 @@ export async function submitFarmerApplication(
   }
 ): Promise<void> {
   try {
-    await setDoc(
-      doc(db, 'farmerProfiles', userId),
-      stripUndefined({
-        userId,
-        email: email.slice(0, 160),
-        fullName: data.fullName.slice(0, 120),
-        mobile: data.mobile.slice(0, 20),
-        farmName: data.farmName.slice(0, 120),
-        farmAddress: data.farmAddress.slice(0, 300),
+    const profileRef = doc(db, 'farmerProfiles', userId);
+    const storeRef = doc(db, 'stores', userId);
+    const [existingProfile, existingStore] = await Promise.all([
+      getDoc(profileRef),
+      getDoc(storeRef),
+    ]);
+
+    if (!existingProfile.exists()) {
+      await setDoc(
+        profileRef,
+        stripUndefined({
+          userId,
+          email: email.slice(0, 160),
+          fullName: data.fullName.slice(0, 120),
+          mobile: data.mobile.slice(0, 20),
+          farmName: data.farmName.slice(0, 120),
+          farmAddress: data.farmAddress.slice(0, 300),
+          state: data.state.slice(0, 80),
+          district: data.district.slice(0, 80),
+          village: data.village.slice(0, 80),
+          pinCode: data.pinCode.slice(0, 6),
+          farmType: data.farmType.slice(0, 60),
+          documentName: data.documentName ? data.documentName.slice(0, 160) : undefined,
+          documentUrl: data.documentUrl ? data.documentUrl.slice(0, 600) : undefined,
+          verificationStatus: 'pending',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+    }
+
+    // Create matching pending store record only if missing (preserves existing approval state)
+    if (!existingStore.exists()) {
+      await setDoc(storeRef, {
+        sellerId: userId,
+        storeName: data.farmName.slice(0, 120),
+        ownerName: data.fullName.slice(0, 120),
+        description: `${data.farmType} located in ${data.village}, ${data.district}, ${data.state}.`,
         state: data.state.slice(0, 80),
         district: data.district.slice(0, 80),
         village: data.village.slice(0, 80),
-        pinCode: data.pinCode.slice(0, 6),
         farmType: data.farmType.slice(0, 60),
-        documentName: data.documentName ? data.documentName.slice(0, 160) : undefined,
-        documentUrl: data.documentUrl ? data.documentUrl.slice(0, 600) : undefined,
-        verificationStatus: 'pending',
+        approved: false,
+        rating: 0,
+        productCount: 0,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
-      })
-    );
-
-    // Create matching pending store record
-    await setDoc(doc(db, 'stores', userId), {
-      sellerId: userId,
-      storeName: data.farmName.slice(0, 120),
-      ownerName: data.fullName.slice(0, 120),
-      description: `${data.farmType} located in ${data.village}, ${data.district}, ${data.state}.`,
-      state: data.state.slice(0, 80),
-      district: data.district.slice(0, 80),
-      village: data.village.slice(0, 80),
-      farmType: data.farmType.slice(0, 60),
-      approved: false,
-      rating: 0,
-      productCount: 0,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+      });
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `farmerProfiles/${userId}`);
   }
@@ -1222,18 +1233,22 @@ export async function submitDeliveryPartnerApplication(
   data: { fullName: string; phone: string; vehicleType: string; state: string; district: string }
 ): Promise<void> {
   try {
-    await setDoc(doc(db, 'deliveryPartners', userId), {
-      userId,
-      fullName: data.fullName.slice(0, 120),
-      phone: data.phone.slice(0, 20),
-      vehicleType: data.vehicleType.slice(0, 40),
-      state: data.state.slice(0, 80),
-      district: data.district.slice(0, 80),
-      verificationStatus: 'pending',
-      isAvailable: true,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    const partnerRef = doc(db, 'deliveryPartners', userId);
+    const existing = await getDoc(partnerRef);
+    if (!existing.exists()) {
+      await setDoc(partnerRef, {
+        userId,
+        fullName: data.fullName.slice(0, 120),
+        phone: data.phone.slice(0, 20),
+        vehicleType: data.vehicleType.slice(0, 40),
+        state: data.state.slice(0, 80),
+        district: data.district.slice(0, 80),
+        verificationStatus: 'pending',
+        isAvailable: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `deliveryPartners/${userId}`);
   }

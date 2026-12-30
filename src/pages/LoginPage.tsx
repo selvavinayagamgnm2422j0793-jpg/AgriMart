@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useMarketplace } from '../context/MarketplaceContext';
+import { formatFirebaseAuthError } from '../lib/authErrors';
 import { getDashboardRouteForRole, type AppRoute } from '../types';
 
 interface LoginPageProps {
@@ -19,23 +20,8 @@ interface LoginPageProps {
   navigate: (next: AppRoute, replace?: boolean) => void;
 }
 
-function formatAuthError(raw: string): string {
-  if (raw.includes('auth/invalid-credential') || raw.includes('auth/wrong-password') || raw.includes('auth/user-not-found')) {
-    return 'Invalid email address or password. Please check your credentials and try again.';
-  }
-  if (raw.includes('auth/too-many-requests')) {
-    return 'Too many failed attempts. Please wait a few minutes or reset your password.';
-  }
-  if (raw.includes('auth/user-disabled')) {
-    return 'This account has been disabled. Please contact AgriMart support.';
-  }
-  if (raw.includes('auth/operation-not-allowed')) {
-    return 'Email/Password sign-in is not enabled yet in Firebase Console. Please continue with Google Sign-In below.';
-  }
-  if (raw.includes('auth/popup-closed-by-user')) {
-    return 'Sign-in window was closed before completing.';
-  }
-  return raw;
+function formatAuthError(err: unknown, context: 'login' | 'google' | 'reset' = 'login'): string {
+  return formatFirebaseAuthError(err, context);
 }
 
 export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
@@ -91,8 +77,7 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
       pushToast(`Welcome back, ${profile.fullName}`, 'success');
       navigate(getDashboardRouteForRole(profile.role), true);
     } catch (err) {
-      const raw = err instanceof Error ? err.message : 'Sign-in failed.';
-      setError(formatAuthError(raw));
+      setError(formatAuthError(err, 'login'));
     } finally {
       setLoading(false);
     }
@@ -112,8 +97,7 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
       pushToast(`Signed in as ${profile.fullName}`, 'success');
       navigate(getDashboardRouteForRole(profile.role), true);
     } catch (err) {
-      const raw = err instanceof Error ? err.message : 'Google Sign-In failed.';
-      setError(formatAuthError(raw));
+      setError(formatAuthError(err, 'google'));
     } finally {
       setLoading(false);
     }
@@ -133,8 +117,7 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
       setResetSent(true);
       pushToast('Password reset link sent to your email.', 'success');
     } catch (err) {
-      const raw = err instanceof Error ? err.message : 'Unable to send reset email.';
-      setError(formatAuthError(raw));
+      setError(formatAuthError(err, 'reset'));
     } finally {
       setLoading(false);
     }
