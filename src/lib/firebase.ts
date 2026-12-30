@@ -63,11 +63,87 @@ export interface FirestoreErrorInfo {
   };
 }
 
+export function formatFirestoreUserError(
+  error: unknown,
+  path: string | null = null,
+  fallback = 'Something went wrong while communicating with the database. Please try again.'
+): string {
+  const rawMessage = error instanceof Error ? error.message : String(error || '');
+  let code =
+    error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code.toLowerCase()
+      : '';
+  let detailText = rawMessage;
+  let effectivePath = path || '';
+
+  // Unwrap legacy JSON-formatted FirestoreErrorInfo messages so users never see raw JSON
+  if (rawMessage.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(rawMessage) as {
+        error?: unknown;
+        path?: unknown;
+      };
+      if (typeof parsed.error === 'string') {
+        detailText = parsed.error;
+      }
+      if (!effectivePath && typeof parsed.path === 'string') {
+        effectivePath = parsed.path;
+      }
+    } catch {
+      // Fall through to string matching
+    }
+  }
+
+  const lower = `${code} ${detailText}`.toLowerCase();
+  const isFarmerVerificationPath =
+    effectivePath.startsWith('farmerProfiles') || effectivePath.startsWith('stores');
+
+  if (
+    lower.includes('permission-denied') ||
+    lower.includes('missing or insufficient permissions')
+  ) {
+    if (isFarmerVerificationPath) {
+      return 'Unable to access or submit your farm verification details due to missing permissions. Please ensure you are signed in with your verified, active farmer account and try again. If this persists, ask an administrator to publish the latest Firestore security rules.';
+    }
+    return 'You do not have permission to perform this action right now. Please verify your account status and sign in again if needed.';
+  }
+  if (lower.includes('unauthenticated')) {
+    return 'Your sign-in session has expired. Please sign in again and retry.';
+  }
+  if (lower.includes('resource-exhausted') || lower.includes('quota exceeded')) {
+    return 'Database usage limit reached temporarily. Please try again later.';
+  }
+  if (lower.includes('unavailable') || lower.includes('client is offline')) {
+    return 'Could not reach the database right now. Please check your internet connection and try again.';
+  }
+  if (lower.includes('deadline-exceeded') || lower.includes('timed out')) {
+    return 'The request took too long to complete. Please check your connection and try again.';
+  }
+  if (lower.includes('invalid-argument')) {
+    return 'Some submitted details are invalid. Please review the form fields and try again.';
+  }
+  if (lower.includes('not-found')) {
+    return 'The requested record could not be found. Please refresh and try again.';
+  }
+  if (lower.includes('already-exists')) {
+    return 'This record already exists. Please refresh the page to view the latest status.';
+  }
+
+  if (detailText && !detailText.trim().startsWith('{')) {
+    return detailText;
+  }
+  return fallback;
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null
 ): never {
+  const errCode =
+    error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code
+      : undefined;
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -86,7 +162,13 @@ export function handleFirestoreError(
     path,
   };
   console.error('Firestore Error:', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+  const friendlyError = new Error(formatFirestoreUserError(error, path)) as Error & {
+    code?: string;
+  };
+  if (errCode) {
+    friendlyError.code = errCode;
+  }
+  throw friendlyError;
 }
 
 export async function testConnection(): Promise<boolean> {

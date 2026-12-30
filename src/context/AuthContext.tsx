@@ -19,7 +19,7 @@ import {
   updateProfile,
   type User,
 } from 'firebase/auth';
-import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { doc, getDoc, serverTimestamp, setDoc, writeBatch } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { assertOnlineForAuth } from '../lib/authErrors';
 import { auth, db, googleProvider } from '../lib/firebase';
@@ -153,64 +153,81 @@ async function ensureRoleSubdocsFromPending(
       withTimeout(getDoc(fRef), FIRESTORE_OP_TIMEOUT_MS, 'checking farmer profile'),
       withTimeout(getDoc(sRef), FIRESTORE_OP_TIMEOUT_MS, 'checking farmer store'),
     ]);
-    const validPin = /^\d{6}$/.test(pending.farmer.pinCode);
-    const safeMobile = (pending.phone || fbUser.phoneNumber || '').trim();
-    let farmerProfileReady = fSnap.exists();
-    if (
+    const cleanMobile = (pending.phone || fbUser.phoneNumber || '').trim();
+    const cleanEmail = (fbUser.email || pending.email || '').trim().toLowerCase().slice(0, 160);
+    const cleanName = (pending.fullName || fbUser.displayName || 'Farmer').trim().slice(0, 120);
+    const cleanFarmName = pending.farmer.farmName.trim().slice(0, 120);
+    const cleanFarmAddress = pending.farmer.farmAddress.trim().slice(0, 300);
+    const cleanState = pending.farmer.state.trim().slice(0, 80);
+    const cleanDistrict = pending.farmer.district.trim().slice(0, 80);
+    const cleanVillage = pending.farmer.village.trim().slice(0, 80);
+    const cleanFarmType = pending.farmer.farmType.trim().slice(0, 60);
+    const cleanPin = pending.farmer.pinCode.replace(/\D/g, '').slice(0, 6);
+    const canCreateProfile =
       !fSnap.exists() &&
-      validPin &&
-      safeMobile.length >= 7 &&
-      pending.farmer.farmName.length >= 2 &&
-      pending.farmer.farmAddress.length >= 4 &&
-      pending.farmer.village.length >= 1
-    ) {
-      await withTimeout(
-        setDoc(fRef, {
+      /^\d{6}$/.test(cleanPin) &&
+      cleanMobile.length >= 7 &&
+      cleanEmail.length >= 3 &&
+      cleanFarmName.length >= 2 &&
+      cleanFarmAddress.length >= 4 &&
+      cleanState.length >= 2 &&
+      cleanDistrict.length >= 2 &&
+      cleanVillage.length >= 1 &&
+      cleanFarmType.length >= 2;
+    const canCreateStore =
+      !sSnap.exists() &&
+      cleanFarmName.length >= 2 &&
+      cleanState.length >= 2 &&
+      cleanDistrict.length >= 2 &&
+      cleanFarmType.length >= 2;
+
+    if (canCreateProfile || canCreateStore) {
+      const batch = writeBatch(db);
+      if (canCreateProfile) {
+        batch.set(fRef, {
           userId: fbUser.uid,
-          fullName: (pending.fullName || fbUser.displayName || 'Farmer').slice(0, 120),
-          email: (fbUser.email || pending.email).slice(0, 160),
-          mobile: safeMobile.slice(0, 20),
-          farmName: pending.farmer.farmName.slice(0, 120),
-          farmAddress: pending.farmer.farmAddress.slice(0, 300),
-          state: pending.farmer.state.slice(0, 80),
-          district: pending.farmer.district.slice(0, 80),
-          village: pending.farmer.village.slice(0, 80),
-          pinCode: pending.farmer.pinCode,
-          farmType: pending.farmer.farmType.slice(0, 60),
+          fullName: cleanName,
+          email: cleanEmail,
+          mobile: cleanMobile.slice(0, 20),
+          farmName: cleanFarmName,
+          farmAddress: cleanFarmAddress,
+          state: cleanState,
+          district: cleanDistrict,
+          village: cleanVillage,
+          pinCode: cleanPin,
+          farmType: cleanFarmType,
           ...(pending.farmer.documentName
-            ? { documentName: pending.farmer.documentName.slice(0, 160) }
+            ? { documentName: pending.farmer.documentName.trim().slice(0, 160) }
             : {}),
           verificationStatus: 'pending',
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
-        }),
-        FIRESTORE_OP_TIMEOUT_MS,
-        'creating farmer profile'
-      );
-      farmerProfileReady = true;
-    }
-    if (!sSnap.exists() && pending.farmer.farmName.length >= 2) {
-      await withTimeout(
-        setDoc(sRef, {
+        });
+      }
+      if (canCreateStore) {
+        batch.set(sRef, {
           sellerId: fbUser.uid,
-          storeName: pending.farmer.farmName.slice(0, 120),
-          ownerName: (pending.fullName || fbUser.displayName || 'Farmer').slice(0, 120),
-          description: `${pending.farmer.farmType} located in ${pending.farmer.village}, ${pending.farmer.district}, ${pending.farmer.state}.`.slice(0, 600),
-          state: pending.farmer.state.slice(0, 80),
-          district: pending.farmer.district.slice(0, 80),
-          village: pending.farmer.village.slice(0, 80),
-          farmType: pending.farmer.farmType.slice(0, 60),
+          storeName: cleanFarmName,
+          ownerName: cleanName,
+          description: `${cleanFarmType} located in ${cleanVillage}, ${cleanDistrict}, ${cleanState}.`.slice(0, 600),
+          state: cleanState,
+          district: cleanDistrict,
+          village: cleanVillage,
+          farmType: cleanFarmType,
           approved: false,
           rating: 0,
           productCount: 0,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
-        }),
+        });
+      }
+      await withTimeout(
+        batch.commit(),
         FIRESTORE_OP_TIMEOUT_MS,
-        'creating farmer store'
+        'creating farmer profile and store'
       );
     }
-    return farmerProfileReady;
+    return fSnap.exists() || canCreateProfile;
   }
 
   if (verifiedRole === 'delivery' && pending.delivery) {

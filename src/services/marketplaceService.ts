@@ -13,6 +13,7 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
   type DocumentData,
   type Unsubscribe,
 } from 'firebase/firestore';
@@ -24,7 +25,15 @@ import {
   uploadBytes,
   uploadBytesResumable,
 } from 'firebase/storage';
-import { auth, db, functions, handleFirestoreError, OperationType, storage } from '../lib/firebase';
+import {
+  auth,
+  db,
+  formatFirestoreUserError,
+  functions,
+  handleFirestoreError,
+  OperationType,
+  storage,
+} from '../lib/firebase';
 import { DEFAULT_CATEGORIES } from '../constants/categories';
 import { AGRIMART_IMAGES } from '../constants/assets';
 import type {
@@ -376,31 +385,87 @@ export async function submitFarmerApplication(
     documentUrl?: string;
   }
 ): Promise<void> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || currentUser.uid !== userId) {
+    throw new Error('Please sign in with your farmer account before submitting farm verification details.');
+  }
+  if (!currentUser.emailVerified) {
+    throw new Error('Please verify your email address before submitting farm verification details.');
+  }
+
+  const cleanEmail = (email || currentUser.email || '').trim().toLowerCase().slice(0, 160);
+  const cleanName = data.fullName.trim().slice(0, 120);
+  const cleanMobile = data.mobile.trim().slice(0, 20);
+  const cleanFarmName = data.farmName.trim().slice(0, 120);
+  const cleanFarmAddress = data.farmAddress.trim().slice(0, 300);
+  const cleanState = data.state.trim().slice(0, 80);
+  const cleanDistrict = data.district.trim().slice(0, 80);
+  const cleanVillage = data.village.trim().slice(0, 80);
+  const cleanPin = data.pinCode.replace(/\D/g, '').slice(0, 6);
+  const cleanFarmType = data.farmType.trim().slice(0, 60);
+
+  if (cleanName.length < 1 || cleanEmail.length < 3) {
+    throw new Error('Your name and email address are required to submit verification.');
+  }
+  if (cleanMobile.length < 7) {
+    throw new Error('Please enter a valid mobile number (at least 7 digits).');
+  }
+  if (cleanFarmName.length < 2) {
+    throw new Error('Please enter your Farm / Store Name (at least 2 characters).');
+  }
+  if (cleanFarmAddress.length < 4) {
+    throw new Error('Please enter your full Farm Address (at least 4 characters).');
+  }
+  if (cleanState.length < 2 || cleanDistrict.length < 2 || cleanVillage.length < 1) {
+    throw new Error('Please select your State and District and enter your Village / Town.');
+  }
+  if (!/^\d{6}$/.test(cleanPin)) {
+    throw new Error('Please enter a valid 6-digit Indian PIN code.');
+  }
+  if (cleanFarmType.length < 2) {
+    throw new Error('Please select a valid Farm Type.');
+  }
+
+  const profileRef = doc(db, 'farmerProfiles', userId);
+  const storeRef = doc(db, 'stores', userId);
+
+  let stepPath = `farmerProfiles/${userId}`;
+  let stepOp = OperationType.CREATE;
   try {
-    const profileRef = doc(db, 'farmerProfiles', userId);
-    const storeRef = doc(db, 'stores', userId);
+    // Ensure fresh verified auth token claims before evaluating Firestore Security Rules
+    await currentUser.getIdToken(false).catch(() => undefined);
+
+    stepOp = OperationType.GET;
     const [existingProfile, existingStore] = await Promise.all([
       getDoc(profileRef),
       getDoc(storeRef),
     ]);
 
+    if (existingProfile.exists() && existingStore.exists()) {
+      return;
+    }
+
+    const batch = writeBatch(db);
+    stepOp = OperationType.CREATE;
+
     if (!existingProfile.exists()) {
-      await setDoc(
+      stepPath = `farmerProfiles/${userId}`;
+      batch.set(
         profileRef,
         stripUndefined({
           userId,
-          email: email.slice(0, 160),
-          fullName: data.fullName.slice(0, 120),
-          mobile: data.mobile.slice(0, 20),
-          farmName: data.farmName.slice(0, 120),
-          farmAddress: data.farmAddress.slice(0, 300),
-          state: data.state.slice(0, 80),
-          district: data.district.slice(0, 80),
-          village: data.village.slice(0, 80),
-          pinCode: data.pinCode.slice(0, 6),
-          farmType: data.farmType.slice(0, 60),
-          documentName: data.documentName ? data.documentName.slice(0, 160) : undefined,
-          documentUrl: data.documentUrl ? data.documentUrl.slice(0, 600) : undefined,
+          email: cleanEmail,
+          fullName: cleanName,
+          mobile: cleanMobile,
+          farmName: cleanFarmName,
+          farmAddress: cleanFarmAddress,
+          state: cleanState,
+          district: cleanDistrict,
+          village: cleanVillage,
+          pinCode: cleanPin,
+          farmType: cleanFarmType,
+          documentName: data.documentName ? data.documentName.trim().slice(0, 160) : undefined,
+          documentUrl: data.documentUrl ? data.documentUrl.trim().slice(0, 600) : undefined,
           verificationStatus: 'pending',
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -408,17 +473,18 @@ export async function submitFarmerApplication(
       );
     }
 
-    // Create matching pending store record only if missing (preserves existing approval state)
+    // Create matching pending store record atomically with farmerProfiles/{uid}
     if (!existingStore.exists()) {
-      await setDoc(storeRef, {
+      stepPath = existingProfile.exists() ? `stores/${userId}` : `farmerProfiles/${userId}`;
+      batch.set(storeRef, {
         sellerId: userId,
-        storeName: data.farmName.slice(0, 120),
-        ownerName: data.fullName.slice(0, 120),
-        description: `${data.farmType} located in ${data.village}, ${data.district}, ${data.state}.`,
-        state: data.state.slice(0, 80),
-        district: data.district.slice(0, 80),
-        village: data.village.slice(0, 80),
-        farmType: data.farmType.slice(0, 60),
+        storeName: cleanFarmName,
+        ownerName: cleanName,
+        description: `${cleanFarmType} located in ${cleanVillage}, ${cleanDistrict}, ${cleanState}.`.slice(0, 600),
+        state: cleanState,
+        district: cleanDistrict,
+        village: cleanVillage,
+        farmType: cleanFarmType,
         approved: false,
         rating: 0,
         productCount: 0,
@@ -426,8 +492,10 @@ export async function submitFarmerApplication(
         updatedAt: serverTimestamp(),
       });
     }
+
+    await batch.commit();
   } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `farmerProfiles/${userId}`);
+    handleFirestoreError(err, stepOp, stepPath);
   }
 }
 
@@ -459,7 +527,7 @@ export function subscribeOwnFarmerProfile(
     },
     (err) => {
       console.error(`Real-time farmerProfiles/${userId} listener error:`, err);
-      onError?.(err instanceof Error ? err : new Error(String(err)));
+      onError?.(new Error(formatFirestoreUserError(err, `farmerProfiles/${userId}`)));
     }
   );
 }
@@ -480,7 +548,7 @@ export function subscribeOwnStore(
     },
     (err) => {
       console.error(`Real-time stores/${storeId} listener error:`, err);
-      onError?.(err instanceof Error ? err : new Error(String(err)));
+      onError?.(new Error(formatFirestoreUserError(err, `stores/${storeId}`)));
     }
   );
 }
@@ -1552,7 +1620,7 @@ export function subscribeFarmerProfilesForAdmin(
     },
     (err) => {
       console.error('Admin real-time farmerProfiles listener error:', err);
-      onError?.(err instanceof Error ? err : new Error(String(err)));
+      onError?.(new Error(formatFirestoreUserError(err, 'farmerProfiles')));
     }
   );
 }
@@ -1573,7 +1641,7 @@ export function subscribeUsersForAdmin(
     },
     (err) => {
       console.error('Admin real-time users listener error:', err);
-      onError?.(err instanceof Error ? err : new Error(String(err)));
+      onError?.(new Error(formatFirestoreUserError(err, 'users')));
     }
   );
 }
@@ -1585,15 +1653,19 @@ export async function adminSetFarmerVerification(
 ): Promise<void> {
   const targetUid = farmer.userId;
   try {
-    await updateDoc(doc(db, 'farmerProfiles', targetUid), {
+    const profileRef = doc(db, 'farmerProfiles', targetUid);
+    const storeRef = doc(db, 'stores', targetUid);
+    const storeSnap = await getDoc(storeRef);
+
+    const batch = writeBatch(db);
+    batch.update(profileRef, {
       verificationStatus: status,
       adminNote: adminNote.slice(0, 300),
       updatedAt: serverTimestamp(),
     });
-    const storeRef = doc(db, 'stores', targetUid);
-    const storeSnap = await getDoc(storeRef);
+
     if (storeSnap.exists()) {
-      await updateDoc(storeRef, {
+      batch.update(storeRef, {
         approved: status === 'approved',
         updatedAt: serverTimestamp(),
       });
@@ -1605,7 +1677,7 @@ export async function adminSetFarmerVerification(
       farmer.district &&
       farmer.farmType
     ) {
-      await setDoc(
+      batch.set(
         storeRef,
         stripUndefined({
           sellerId: targetUid,
@@ -1624,6 +1696,9 @@ export async function adminSetFarmerVerification(
         })
       );
     }
+
+    await batch.commit();
+
     await writeAuditLog(
       `farmer_${status}`,
       'farmerProfiles',

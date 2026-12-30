@@ -710,17 +710,19 @@ service cloud.firestore {
     match /farmerProfiles/{farmerId} {
       allow get: if isValidId(farmerId) && (isOwner(farmerId) || isAdmin());
       allow list: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
-      allow create: if isValidId(farmerId) && isVerified() && isValidFarmerProfile(incoming()) &&
+      allow create: if isValidId(farmerId) && isFarmerUser() && isValidFarmerProfile(incoming()) &&
         farmerId == request.auth.uid &&
         incoming().userId == request.auth.uid &&
         incoming().verificationStatus == 'pending' &&
+        !('adminNote' in incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isValidId(farmerId) && isValidFarmerProfile(incoming()) && (
         isAdmin() ||
         (
-          isOwner(farmerId) && isVerified() &&
+          isOwner(farmerId) && isFarmerUser() &&
           incoming().userId == existing().userId &&
+          incoming().email == existing().email &&
           incoming().verificationStatus == existing().verificationStatus &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
@@ -735,21 +737,33 @@ service cloud.firestore {
     }
 
     match /stores/{storeId} {
-      allow get: if isValidId(storeId) && (existing().approved == true || isOwner(existing().sellerId) || isAdmin());
+      allow get: if isValidId(storeId) && (
+        isOwner(storeId) ||
+        isAdmin() ||
+        (resource != null && (existing().approved == true || isOwner(existing().sellerId)))
+      );
       allow list: if existing().approved == true || isAdmin() || (isSignedIn() && existing().sellerId == request.auth.uid);
       allow create: if isValidId(storeId) && isVerified() && isValidStore(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (
           isAdmin() ||
-          (incoming().sellerId == request.auth.uid && incoming().approved == false)
+          (
+            isFarmerUser() &&
+            storeId == request.auth.uid &&
+            incoming().sellerId == request.auth.uid &&
+            incoming().approved == false &&
+            incoming().rating == 0 &&
+            incoming().productCount == 0
+          )
         );
       allow update: if isValidId(storeId) && isValidStore(incoming()) && (
         isAdmin() ||
         (
-          isOwner(existing().sellerId) && isVerified() &&
+          isOwner(existing().sellerId) && isFarmerUser() &&
           incoming().sellerId == existing().sellerId &&
           incoming().approved == existing().approved &&
+          incoming().rating == existing().rating &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
           incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'ownerName', 'description', 'state', 'district', 'village', 'farmType', 'productCount', 'updatedAt'])

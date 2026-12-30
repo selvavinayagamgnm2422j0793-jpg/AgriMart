@@ -1,3 +1,5 @@
+import { formatFirestoreUserError } from './firebase';
+
 export type AuthErrorContext = 'login' | 'register' | 'google' | 'reset';
 
 export function getFirebaseErrorCode(err: unknown): string {
@@ -72,6 +74,13 @@ export function formatFirebaseAuthError(
     default:
       if (raw.toLowerCase().includes('network-request-failed')) {
         return 'Unable to reach Firebase Authentication from this browser (auth/network-request-failed). Please check ad-blockers, Brave Shields, VPN/firewall rules, or your internet connection and try again.';
+      }
+      if (
+        raw.trim().startsWith('{') ||
+        raw.toLowerCase().includes('permission-denied') ||
+        raw.toLowerCase().includes('insufficient permissions')
+      ) {
+        return formatFirestoreUserError(err);
       }
       return raw || (context === 'register' ? 'Registration failed. Please try again.' : 'Sign-in failed. Please try again.');
   }
