@@ -14,6 +14,7 @@ import {
   where,
   type DocumentData,
 } from 'firebase/firestore';
+import { httpsCallable } from 'firebase/functions';
 import {
   deleteObject,
   getDownloadURL,
@@ -21,7 +22,7 @@ import {
   uploadBytes,
   uploadBytesResumable,
 } from 'firebase/storage';
-import { auth, db, handleFirestoreError, OperationType, storage } from '../lib/firebase';
+import { auth, db, functions, handleFirestoreError, OperationType, storage } from '../lib/firebase';
 import { DEFAULT_CATEGORIES } from '../constants/categories';
 import { AGRIMART_IMAGES } from '../constants/assets';
 import type {
@@ -1651,6 +1652,46 @@ export async function adminUpdateUserRoleOrStatus(
     );
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}`);
+  }
+}
+
+export interface AdminDeleteUserResult {
+  ok: boolean;
+  targetUid: string;
+  role: string;
+  archivedProducts: number;
+  deletedFromAuth: boolean;
+  deletedFromFirestore: boolean;
+}
+
+export async function adminDeleteUserAccount(
+  targetUid: string,
+  reason: string
+): Promise<AdminDeleteUserResult> {
+  const cleanReason = reason.trim();
+  if (cleanReason.length < 3) {
+    throw new Error('Please provide a reason for deletion (at least 3 characters).');
+  }
+  const callable = httpsCallable<
+    { targetUid: string; reason: string },
+    AdminDeleteUserResult
+  >(functions, 'adminDeleteUserAccount');
+
+  try {
+    const res = await callable({ targetUid, reason: cleanReason.slice(0, 400) });
+    if (!res.data?.ok || !res.data?.deletedFromAuth || !res.data?.deletedFromFirestore) {
+      throw new Error('Account deletion did not complete across both Auth and Firestore.');
+    }
+    return res.data;
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code || '';
+    const message = err instanceof Error ? err.message : 'Permanent account deletion failed.';
+    if (code === 'functions/not-found' || code === 'functions/unavailable' || message.toLowerCase().includes('cors')) {
+      throw new Error(
+        'Permanent deletion requires deploying the Firebase Cloud Function "adminDeleteUserAccount" (Blaze plan + Firebase Admin SDK). No account data was deleted.'
+      );
+    }
+    throw new Error(message);
   }
 }
 

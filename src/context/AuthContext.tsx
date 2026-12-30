@@ -481,8 +481,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const cred = await signInWithPopup(auth, googleProvider);
       const res = await resolveAccountFromFirestore(cred.user, {
-        allowCreateCustomerOnMissing: true,
+        allowCreateCustomerOnMissing: false,
       });
+      if (res.issue === 'missing_profile') {
+        await signOut(auth).catch(() => {});
+        applyResolved(null, {
+          profile: null,
+          role: null,
+          farmerStatus: null,
+          deliveryStatus: null,
+          issue: 'missing_profile',
+        });
+        return { profile: null, issue: 'missing_profile' as const };
+      }
       applyResolved(cred.user, res);
       return { profile: res.profile, issue: res.issue };
     } finally {
@@ -502,6 +513,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const res = await resolveAccountFromFirestore(cred.user, {
           allowCreateCustomerOnMissing: false,
         });
+        if (res.issue === 'missing_profile') {
+          await signOut(auth).catch(() => {});
+          applyResolved(null, {
+            profile: null,
+            role: null,
+            farmerStatus: null,
+            deliveryStatus: null,
+            issue: 'missing_profile',
+          });
+          return { profile: null, issue: 'missing_profile' as const };
+        }
         applyResolved(cred.user, res);
         return { profile: res.profile, issue: res.issue };
       } finally {

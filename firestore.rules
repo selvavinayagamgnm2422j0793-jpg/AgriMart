@@ -43,13 +43,13 @@ service cloud.firestore {
     }
 
     function isApprovedFarmer() {
-      return isVerified() &&
+      return isActiveUser() &&
         exists(/databases/$(database)/documents/farmerProfiles/$(request.auth.uid)) &&
         get(/databases/$(database)/documents/farmerProfiles/$(request.auth.uid)).data.verificationStatus == 'approved';
     }
 
     function isApprovedDeliveryPartner() {
-      return isVerified() &&
+      return isActiveUser() &&
         exists(/databases/$(database)/documents/deliveryPartners/$(request.auth.uid)) &&
         get(/databases/$(database)/documents/deliveryPartners/$(request.auth.uid)).data.verificationStatus == 'approved';
     }
@@ -818,36 +818,36 @@ service cloud.firestore {
     }
 
     match /carts/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow get: if isValidId(userId) && ((isOwner(userId) && isActiveUser()) || isAdmin());
       allow list: if isAdmin();
-      allow create: if isValidId(userId) && isOwner(userId) && isValidCart(incoming()) &&
+      allow create: if isValidId(userId) && isOwner(userId) && isActiveUser() && isValidCart(incoming()) &&
         incoming().userId == request.auth.uid && incoming().updatedAt == request.time;
-      allow update: if isValidId(userId) && isValidCart(incoming()) && isOwner(userId) &&
+      allow update: if isValidId(userId) && isValidCart(incoming()) && isOwner(userId) && isActiveUser() &&
         incoming().userId == existing().userId && incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly(['items', 'updatedAt']);
-      allow delete: if isValidId(userId) && isOwner(userId);
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
     }
 
     match /wishlists/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow get: if isValidId(userId) && ((isOwner(userId) && isActiveUser()) || isAdmin());
       allow list: if isAdmin();
-      allow create: if isValidId(userId) && isOwner(userId) && isValidWishlist(incoming()) &&
+      allow create: if isValidId(userId) && isOwner(userId) && isActiveUser() && isValidWishlist(incoming()) &&
         incoming().userId == request.auth.uid && incoming().updatedAt == request.time;
-      allow update: if isValidId(userId) && isValidWishlist(incoming()) && isOwner(userId) &&
+      allow update: if isValidId(userId) && isValidWishlist(incoming()) && isOwner(userId) && isActiveUser() &&
         incoming().userId == existing().userId && incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly(['productIds', 'updatedAt']);
-      allow delete: if isValidId(userId) && isOwner(userId);
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
     }
 
     match /addresses/{addressId} {
-      allow get: if isValidId(addressId) && (isOwner(existing().userId) || isAdmin());
-      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
-      allow create: if isValidId(addressId) && isVerified() && isValidAddress(incoming()) &&
+      allow get: if isValidId(addressId) && ((isOwner(existing().userId) && isActiveUser()) || isAdmin());
+      allow list: if isSignedIn() && ((existing().userId == request.auth.uid && isActiveUser()) || isAdmin());
+      allow create: if isValidId(addressId) && isActiveUser() && isValidAddress(incoming()) &&
         incoming().userId == request.auth.uid && incoming().createdAt == request.time;
       allow update: if isValidId(addressId) && isValidAddress(incoming()) && (
         isAdmin() ||
         (
-          isOwner(existing().userId) && isVerified() &&
+          isOwner(existing().userId) && isActiveUser() &&
           incoming().userId == existing().userId &&
           incoming().createdAt == existing().createdAt &&
           incoming().diff(existing()).affectedKeys().hasOnly(['label', 'fullName', 'phone', 'line1', 'line2', 'state', 'district', 'city', 'pinCode', 'isDefault'])

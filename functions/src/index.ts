@@ -1,5 +1,5 @@
 import { getAuth } from 'firebase-admin/auth';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue, type QueryDocumentSnapshot } from 'firebase-admin/firestore';
 import { logger } from 'firebase-functions';
 import {
   onDocumentCreated,
@@ -895,3 +895,219 @@ export const onSellerOrderCancelledRestoreStock = onDocumentUpdated(
     logger.info('seller_order_cancelled_stock_restored', { sellerOrderId, itemCount: items.length });
   }
 );
+
+/**
+ * 10. adminDeleteUserAccount (2nd Gen Callable — Admin Only)
+ * Permanently deletes an eligible Customer, Farmer, or Delivery Partner account
+ * using the Firebase Admin SDK against the exact named Firestore database.
+ * - Verifies caller admin role and protects self & admin accounts.
+ * - Blocks farmer deletion if unresolved orders, payouts, or active deliveries exist.
+ * - Blocks delivery partner deletion if active assigned deliveries exist.
+ * - Retry-safe: archives farmer products, disables store, removes carts/wishlists/
+ *   addresses/notifications/fcmTokens/user profile, revokes tokens, deletes Auth user,
+ *   preserves all order/payment/invoice/payout records, and writes an auditLog entry.
+ */
+const AdminDeleteUserSchema = z.object({
+  targetUid: z.string().min(4).max(128),
+  reason: z.string().trim().min(3).max(400),
+});
+
+async function deleteDocsInBatches(docs: QueryDocumentSnapshot[]): Promise<number> {
+  let deleted = 0;
+  for (let i = 0; i < docs.length; i += 400) {
+    const slice = docs.slice(i, i + 400);
+    const batch = db.batch();
+    for (const d of slice) {
+      batch.delete(d.ref);
+    }
+    await batch.commit();
+    deleted += slice.length;
+  }
+  return deleted;
+}
+
+export const adminDeleteUserAccount = onCall(callableOptions, async (request) => {
+  assertAppCheckIfEnabled(request);
+  if (!request.auth) {
+    throw new HttpsError('unauthenticated', 'Please sign in as an administrator.');
+  }
+
+  const caller = await verifyCallerRole(request.auth.uid);
+  if (!caller.isAdmin) {
+    throw new HttpsError('permission-denied', 'Administrator privileges are required to delete accounts.');
+  }
+
+  const parsed = AdminDeleteUserSchema.safeParse(request.data);
+  if (!parsed.success) {
+    throw new HttpsError('invalid-argument', 'A valid targetUid and deletion reason (3–400 chars) are required.');
+  }
+
+  const { targetUid, reason } = parsed.data;
+  if (targetUid === caller.uid) {
+    throw new HttpsError('failed-precondition', 'Administrators cannot delete their own account.');
+  }
+
+  const [targetAdminSnap, targetUserSnap, targetFarmerSnap, targetPartnerSnap] = await Promise.all([
+    db.collection('admins').doc(targetUid).get(),
+    db.collection('users').doc(targetUid).get(),
+    db.collection('farmerProfiles').doc(targetUid).get(),
+    db.collection('deliveryPartners').doc(targetUid).get(),
+  ]);
+
+  const userData = targetUserSnap.exists
+    ? (targetUserSnap.data() as { role?: string; email?: string; fullName?: string; status?: string })
+    : null;
+
+  if (targetAdminSnap.exists || userData?.role === 'admin') {
+    throw new HttpsError('failed-precondition', 'Administrator accounts are protected and cannot be deleted.');
+  }
+
+  const targetRole = String(
+    userData?.role || (targetFarmerSnap.exists ? 'farmer' : targetPartnerSnap.exists ? 'delivery' : 'customer')
+  );
+  const targetEmail = String(userData?.email || '');
+  const targetName = String(userData?.fullName || targetUid);
+
+  // Farmer safety checks: block deletion when unresolved obligations exist
+  if (targetRole === 'farmer' || targetFarmerSnap.exists) {
+    const [sellerOrdersSnap, payoutsSnap, farmerDelivSnap] = await Promise.all([
+      db.collection('sellerOrders').where('sellerId', '==', targetUid).get(),
+      db.collection('payouts').where('sellerId', '==', targetUid).get(),
+      db.collection('deliveryRequests').where('sellerId', '==', targetUid).get(),
+    ]);
+
+    const unresolvedOrders = sellerOrdersSnap.docs.filter((d) => {
+      const st = String(d.data()?.status || '');
+      return st !== 'Delivered' && st !== 'Cancelled' && st !== 'Refunded';
+    });
+    const unresolvedPayouts = payoutsSnap.docs.filter((d) => {
+      const st = String(d.data()?.status || '');
+      return st === 'pending' || st === 'processing';
+    });
+    const openDeliveries = farmerDelivSnap.docs.filter((d) => {
+      const st = String(d.data()?.status || '');
+      return st !== 'delivered' && st !== 'cancelled';
+    });
+
+    if (unresolvedOrders.length > 0 || unresolvedPayouts.length > 0 || openDeliveries.length > 0) {
+      throw new HttpsError(
+        'failed-precondition',
+        `Cannot delete farmer while obligations remain: ${unresolvedOrders.length} unresolved order(s), ${unresolvedPayouts.length} pending payout(s), ${openDeliveries.length} active delivery request(s). Resolve or cancel them first.`
+      );
+    }
+  }
+
+  // Delivery partner safety check: block deletion while assigned to active deliveries
+  if (targetRole === 'delivery' || targetPartnerSnap.exists) {
+    const assignedSnap = await db
+      .collection('deliveryRequests')
+      .where('assignedPartnerId', '==', targetUid)
+      .get();
+    const activeAssigned = assignedSnap.docs.filter((d) => {
+      const st = String(d.data()?.status || '');
+      return st !== 'delivered' && st !== 'cancelled';
+    });
+    if (activeAssigned.length > 0) {
+      throw new HttpsError(
+        'failed-precondition',
+        `Cannot delete delivery partner while ${activeAssigned.length} active delivery assignment(s) remain open.`
+      );
+    }
+  }
+
+  // 1. Archive all farmer products and disable store so items leave marketplace immediately
+  let archivedProducts = 0;
+  if (targetRole === 'farmer' || targetFarmerSnap.exists) {
+    const prodSnap = await db.collection('products').where('sellerId', '==', targetUid).get();
+    for (let i = 0; i < prodSnap.docs.length; i += 400) {
+      const slice = prodSnap.docs.slice(i, i + 400);
+      const batch = db.batch();
+      for (const d of slice) {
+        batch.update(d.ref, {
+          status: 'archived',
+          stock: 0,
+          deliveryAvailable: false,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      archivedProducts += slice.length;
+    }
+
+    const storeRef = db.collection('stores').doc(targetUid);
+    const storeSnap = await storeRef.get();
+    if (storeSnap.exists) {
+      await storeRef.update({
+        approved: false,
+        productCount: 0,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+    if (targetFarmerSnap.exists) {
+      await targetFarmerSnap.ref.delete();
+    }
+  }
+
+  // 2. Remove delivery partner profile & obsolete push notification tokens
+  if (targetPartnerSnap.exists) {
+    await targetPartnerSnap.ref.delete();
+  }
+
+  // 3. Remove carts, wishlists, saved addresses, and notifications (preserves orders/payments/invoices)
+  const [addressesSnap, notificationsSnap] = await Promise.all([
+    db.collection('addresses').where('userId', '==', targetUid).get(),
+    db.collection('notifications').where('userId', '==', targetUid).get(),
+  ]);
+
+  await Promise.all([
+    db.collection('carts').doc(targetUid).delete().catch(() => undefined),
+    db.collection('wishlists').doc(targetUid).delete().catch(() => undefined),
+    deleteDocsInBatches(addressesSnap.docs),
+    deleteDocsInBatches(notificationsSnap.docs),
+  ]);
+
+  // 4. Delete the Firestore user profile document
+  if (targetUserSnap.exists) {
+    await targetUserSnap.ref.delete();
+  }
+
+  // 5. Revoke tokens and delete user from Firebase Authentication (retry-safe)
+  let deletedFromAuth = false;
+  try {
+    await getAuth().revokeRefreshTokens(targetUid);
+    await getAuth().deleteUser(targetUid);
+    deletedFromAuth = true;
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code || '';
+    if (code === 'auth/user-not-found') {
+      deletedFromAuth = true;
+    } else {
+      logger.error('admin_delete_user_auth_failed', { targetUid, code });
+      throw new HttpsError(
+        'internal',
+        'Firestore cleanup succeeded, but Firebase Authentication deletion failed. Retry deletion to finish cleanly.'
+      );
+    }
+  }
+
+  // 6. Write immutable audit log entry
+  await db.collection('auditLogs').add({
+    actorUid: caller.uid,
+    actorEmail: request.auth.token.email || 'admin',
+    action: 'delete_user',
+    entityType: 'users',
+    entityId: targetUid,
+    summary: `Permanently deleted ${targetRole} account "${targetName}" (${targetEmail || targetUid}). Reason: ${reason}. Archived products: ${archivedProducts}. Orders & financial records preserved.`,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+
+  return {
+    ok: true,
+    targetUid,
+    role: targetRole,
+    archivedProducts,
+    deletedFromAuth,
+    deletedFromFirestore: true,
+  };
+});
+

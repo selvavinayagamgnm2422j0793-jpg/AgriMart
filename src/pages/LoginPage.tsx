@@ -57,7 +57,7 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
     }
     if (issue === 'missing_profile') {
       setError(
-        'Your user profile was not found in AgriMart. Please create an account first or contact support.'
+        'This account has been deleted or is not registered with AgriMart. Please register again to create a new account.'
       );
       return true;
     }
@@ -145,7 +145,7 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
     (authIssue === 'suspended'
       ? 'Your account has been suspended by an administrator. Please contact AgriMart support.'
       : authIssue === 'missing_profile'
-        ? 'Your Firestore user profile could not be found. Please register or contact support.'
+        ? 'This account has been deleted or is not registered with AgriMart. Please register again to create a new account.'
         : authIssue === 'email_unverified'
           ? 'Please verify your email address before signing in to your dashboard.'
           : authIssue === 'timeout'
@@ -190,9 +190,28 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
           )}
 
           {activeIssueMessage && (
-            <div className="mb-5 p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800 flex items-start gap-2.5 leading-relaxed">
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>{activeIssueMessage}</span>
+            <div className="mb-5 p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800 space-y-2.5 leading-relaxed">
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{activeIssueMessage}</span>
+              </div>
+              {(authIssue === 'missing_profile' ||
+                activeIssueMessage.toLowerCase().includes('deleted') ||
+                activeIssueMessage.toLowerCase().includes('not registered') ||
+                activeIssueMessage.toLowerCase().includes('invalid email')) && (
+                <div className="pl-6">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearAuthIssue();
+                      navigate({ page: 'register', roleType: 'customer' });
+                    }}
+                    className="inline-flex items-center px-3.5 py-1.5 rounded-lg bg-forest-900 hover:bg-forest-800 text-white text-xs font-semibold cursor-pointer transition-colors"
+                  >
+                    Register Now
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

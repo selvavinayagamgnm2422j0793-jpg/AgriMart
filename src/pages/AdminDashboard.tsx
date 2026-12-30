@@ -35,6 +35,7 @@ import { useMarketplace } from '../context/MarketplaceContext';
 import {
   adminAssignDeliveryPartner,
   adminCreatePayout,
+  adminDeleteUserAccount,
   adminProcessRefund,
   adminReplyTicket,
   adminSaveCategory,
@@ -125,6 +126,8 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
     user: UserProfile & { id: string };
     nextStatus: 'active' | 'suspended';
   } | null>(null);
+  const [pendingUserDelete, setPendingUserDelete] = useState<(UserProfile & { id: string }) | null>(null);
+  const [deleteReason, setDeleteReason] = useState('');
   const [pendingFarmerSuspend, setPendingFarmerSuspend] = useState<(FarmerProfile & { id: string }) | null>(null);
   const [pendingProductDelete, setPendingProductDelete] = useState<Product | null>(null);
   const [userSearch, setUserSearch] = useState('');
@@ -133,6 +136,26 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
   const [productStatusFilter, setProductStatusFilter] = useState('all');
   const [reportRange, setReportRange] = useState<'all' | '7d' | '30d' | '90d' | 'year'>('all');
   const [actionBusy, setActionBusy] = useState(false);
+
+  const duplicateAccountWarnings = useMemo(() => {
+    const emailMap = new Map<string, Array<UserProfile & { id: string }>>();
+    for (const u of users) {
+      const normalized = (u.email || '').trim().toLowerCase();
+      if (!normalized) continue;
+      const list = emailMap.get(normalized) || [];
+      list.push(u);
+      emailMap.set(normalized, list);
+    }
+    const duplicateEmails = Array.from(emailMap.entries()).filter(([, list]) => list.length > 1);
+    const farmerProfileUids = new Set(farmers.map((f) => f.userId));
+    const partnerUids = new Set(partners.map((dp) => dp.userId));
+    const roleMismatches = users.filter((u) => {
+      if (u.role === 'farmer' && !farmerProfileUids.has(u.uid)) return true;
+      if (u.role === 'delivery' && !partnerUids.has(u.uid)) return true;
+      return false;
+    });
+    return { duplicateEmails, roleMismatches };
+  }, [users, farmers, partners]);
 
   const loadAll = async () => {
     setLoading(true);
@@ -1175,6 +1198,35 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
                       </select>
                     </div>
                   </div>
+                  {(duplicateAccountWarnings.duplicateEmails.length > 0 ||
+                    duplicateAccountWarnings.roleMismatches.length > 0) && (
+                    <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-950 space-y-1.5">
+                      <p className="font-semibold flex items-center gap-1.5">
+                        <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
+                        Account Integrity Review (No automatic merges or deletions performed)
+                      </p>
+                      {duplicateAccountWarnings.duplicateEmails.length > 0 && (
+                        <p>
+                          Duplicate emails detected:{' '}
+                          <strong>
+                            {duplicateAccountWarnings.duplicateEmails
+                              .map(([em, list]) => `${em} (${list.length} UIDs)`)
+                              .join(', ')}
+                          </strong>
+                        </p>
+                      )}
+                      {duplicateAccountWarnings.roleMismatches.length > 0 && (
+                        <p>
+                          Profiles missing role sub-document:{' '}
+                          <strong>
+                            {duplicateAccountWarnings.roleMismatches
+                              .map((u) => `${u.fullName} (${u.role})`)
+                              .join(', ')}
+                          </strong>
+                        </p>
+                      )}
+                    </div>
+                  )}
                   <div className="overflow-x-auto">
                     <table className="w-full text-xs text-left min-w-[660px]">
                       <thead className="text-charcoal-500 border-b border-border-hairline">
@@ -1212,26 +1264,39 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
                                   {isSuspended ? 'Blocked / Suspended' : 'Active'}
                                 </span>
                               </td>
-                              <td className="py-2.5 text-right">
+                              <td className="py-2.5 text-right whitespace-nowrap">
                                 {isAdminUser ? (
-                                  <span className="text-charcoal-500">Protected</span>
+                                  <span className="text-charcoal-500 font-medium">Protected</span>
                                 ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setPendingUserAction({
-                                        user: u,
-                                        nextStatus: isSuspended ? 'active' : 'suspended',
-                                      })
-                                    }
-                                    className={`px-2.5 py-1 rounded-md text-xs font-semibold cursor-pointer ${
-                                      isSuspended
-                                        ? 'bg-fresh-600 text-white hover:bg-forest-900'
-                                        : 'border border-red-200 bg-white text-red-700 hover:bg-red-50'
-                                    }`}
-                                  >
-                                    {isSuspended ? 'Unblock User' : 'Block User'}
-                                  </button>
+                                  <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setPendingUserAction({
+                                          user: u,
+                                          nextStatus: isSuspended ? 'active' : 'suspended',
+                                        })
+                                      }
+                                      className={`px-2.5 py-1 rounded-md text-xs font-semibold cursor-pointer ${
+                                        isSuspended
+                                          ? 'bg-fresh-600 text-white hover:bg-forest-900'
+                                          : 'border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                                      }`}
+                                    >
+                                      {isSuspended ? 'Unblock User' : 'Block User'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setDeleteReason('');
+                                        setPendingUserDelete(u);
+                                      }}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-red-600 hover:bg-red-700 text-white text-xs font-semibold cursor-pointer transition-colors"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                      Delete User
+                                    </button>
+                                  </div>
                                 )}
                               </td>
                             </tr>
@@ -1494,6 +1559,98 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
             .finally(() => setActionBusy(false));
         }}
       />
+
+      <ConfirmDialog
+        open={Boolean(pendingUserDelete)}
+        title="Permanently Delete User Account?"
+        description="Are you sure you want to permanently delete this user account? The user will no longer be able to log in using this account and must register again to access AgriMart."
+        confirmLabel="Permanently Delete"
+        cancelLabel="Cancel"
+        destructive
+        busy={actionBusy}
+        onCancel={() => {
+          if (!actionBusy) {
+            setPendingUserDelete(null);
+            setDeleteReason('');
+          }
+        }}
+        onConfirm={() => {
+          if (!pendingUserDelete) return;
+          const trimmedReason = deleteReason.trim();
+          if (trimmedReason.length < 3) {
+            pushToast('Enter a reason for deletion (at least 3 characters).', 'error');
+            return;
+          }
+          const target = pendingUserDelete;
+          setActionBusy(true);
+          void (async () => {
+            try {
+              const result = await adminDeleteUserAccount(target.uid, trimmedReason);
+              await Promise.all([loadAll(), refreshCatalog()]);
+              pushToast(
+                `Permanently deleted ${target.fullName} (${result.role})${
+                  result.archivedProducts > 0
+                    ? ` and archived ${result.archivedProducts} product(s).`
+                    : '.'
+                }`,
+                'success'
+              );
+              setPendingUserDelete(null);
+              setDeleteReason('');
+            } catch (err) {
+              pushToast(
+                err instanceof Error ? err.message : 'Account deletion failed.',
+                'error'
+              );
+            } finally {
+              setActionBusy(false);
+            }
+          })();
+        }}
+      >
+        {pendingUserDelete && (
+          <div className="space-y-3 text-xs">
+            <div className="p-3 rounded-xl bg-red-50/70 border border-red-200 space-y-1 text-charcoal-900">
+              <p>
+                <span className="font-semibold">Name:</span> {pendingUserDelete.fullName}
+              </p>
+              <p>
+                <span className="font-semibold">Email:</span> {pendingUserDelete.email}
+              </p>
+              <p>
+                <span className="font-semibold">Role:</span>{' '}
+                <span className="capitalize">{pendingUserDelete.role}</span>
+              </p>
+              <p>
+                <span className="font-semibold">Account Status:</span>{' '}
+                {pendingUserDelete.status === 'suspended' ? 'Blocked / Suspended' : 'Active'}
+              </p>
+              <p className="font-mono text-[11px] text-charcoal-600 pt-0.5">
+                UID: {pendingUserDelete.uid}
+              </p>
+            </div>
+            <div className="space-y-1">
+              <label
+                htmlFor="admin-delete-user-reason"
+                className="font-semibold text-charcoal-800 block"
+              >
+                Reason for deletion <span className="text-red-600">*</span>
+              </label>
+              <textarea
+                id="admin-delete-user-reason"
+                rows={3}
+                value={deleteReason}
+                onChange={(e) => setDeleteReason(e.target.value)}
+                placeholder="Explain why this account is being permanently deleted..."
+                className="w-full px-3 py-2 rounded-xl border border-border-hairline text-xs focus:outline-none focus:border-red-600"
+              />
+            </div>
+            <p className="text-[11px] text-charcoal-600 leading-relaxed">
+              Executes server-side via Firebase Admin SDK (`adminDeleteUserAccount`). Historical orders, invoices, payments, and audit logs are preserved.
+            </p>
+          </div>
+        )}
+      </ConfirmDialog>
     </main>
   );
 }
