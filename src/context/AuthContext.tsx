@@ -155,6 +155,7 @@ async function ensureRoleSubdocsFromPending(
     ]);
     const validPin = /^\d{6}$/.test(pending.farmer.pinCode);
     const safeMobile = (pending.phone || fbUser.phoneNumber || '').trim();
+    let farmerProfileReady = fSnap.exists();
     if (
       !fSnap.exists() &&
       validPin &&
@@ -186,6 +187,7 @@ async function ensureRoleSubdocsFromPending(
         FIRESTORE_OP_TIMEOUT_MS,
         'creating farmer profile'
       );
+      farmerProfileReady = true;
     }
     if (!sSnap.exists() && pending.farmer.farmName.length >= 2) {
       await withTimeout(
@@ -208,7 +210,7 @@ async function ensureRoleSubdocsFromPending(
         'creating farmer store'
       );
     }
-    return true;
+    return farmerProfileReady;
   }
 
   if (verifiedRole === 'delivery' && pending.delivery) {
@@ -219,6 +221,7 @@ async function ensureRoleSubdocsFromPending(
       'checking delivery partner profile'
     );
     const safePhone = (pending.phone || fbUser.phoneNumber || '').trim();
+    let deliveryReady = dSnap.exists();
     if (!dSnap.exists() && safePhone.length >= 7) {
       await withTimeout(
         setDoc(dRef, {
@@ -236,8 +239,9 @@ async function ensureRoleSubdocsFromPending(
         FIRESTORE_OP_TIMEOUT_MS,
         'creating delivery partner profile'
       );
+      deliveryReady = true;
     }
-    return true;
+    return deliveryReady;
   }
 
   return verifiedRole === 'customer';
@@ -362,13 +366,15 @@ async function resolveAccountFromFirestore(
           FIRESTORE_OP_TIMEOUT_MS,
           'completing verified user profile'
         );
-        await ensureRoleSubdocsFromPending(fbUser, safeRole, pending);
-        clearPendingRegistration(fbUser.email);
+        const subdocsReady = await ensureRoleSubdocsFromPending(fbUser, safeRole, pending);
+        if (subdocsReady) {
+          clearPendingRegistration(fbUser.email);
+        }
         return {
           profile: pendingProfile,
           role: safeRole,
-          farmerStatus: safeRole === 'farmer' ? 'pending' : null,
-          deliveryStatus: safeRole === 'delivery' ? 'pending' : null,
+          farmerStatus: safeRole === 'farmer' ? (subdocsReady ? 'pending' : null) : null,
+          deliveryStatus: safeRole === 'delivery' ? (subdocsReady ? 'pending' : null) : null,
           issue: null,
         };
       } catch (err) {
@@ -522,17 +528,21 @@ async function resolveAccountFromFirestore(
         'loading farmer profile'
       );
       if (!fSnap.exists() && pendingForSubdoc?.role === 'farmer' && pendingForSubdoc.farmer) {
-        await ensureRoleSubdocsFromPending(fbUser, 'farmer', pendingForSubdoc);
-        clearPendingRegistration(fbUser.email);
-        farmerStatus = 'pending';
+        const created = await ensureRoleSubdocsFromPending(fbUser, 'farmer', pendingForSubdoc);
+        if (created) {
+          clearPendingRegistration(fbUser.email);
+          farmerStatus = 'pending';
+        } else {
+          farmerStatus = null;
+        }
       } else {
         farmerStatus = fSnap.exists()
           ? normalizeVerificationStatus(fSnap.data().verificationStatus)
-          : 'pending';
+          : null;
       }
-    } catch {
-      // Farmer profile lookup error must not block the entire app or auto-approve.
-      farmerStatus = 'pending';
+    } catch (err) {
+      console.warn('Farmer verification profile lookup failed:', err);
+      farmerStatus = null;
     }
   } else if (verifiedRole === 'delivery') {
     try {
@@ -856,7 +866,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         applyResolved(fbUser, {
           profile: newProfile,
           role: assignedRole,
-          farmerStatus: assignedRole === 'farmer' ? 'pending' : null,
+          farmerStatus: null,
           deliveryStatus: assignedRole === 'delivery' ? 'pending' : null,
           issue: null,
         });
@@ -1100,7 +1110,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           'creating user profile'
         );
 
-        await ensureRoleSubdocsFromPending(user, safeRole, {
+        const subdocsReady = await ensureRoleSubdocsFromPending(user, safeRole, {
           uid: user.uid,
           email: cleanEmail,
           fullName: cleanName,
@@ -1110,13 +1120,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           delivery: payload.delivery,
           createdAtMs: Date.now(),
         });
-        clearPendingRegistration(cleanEmail);
+        if (subdocsReady) {
+          clearPendingRegistration(cleanEmail);
+        }
 
         const resolved: ResolvedAccount = {
           profile: newProfile,
           role: safeRole,
-          farmerStatus: safeRole === 'farmer' ? 'pending' : null,
-          deliveryStatus: safeRole === 'delivery' ? 'pending' : null,
+          farmerStatus: safeRole === 'farmer' ? (subdocsReady ? 'pending' : null) : null,
+          deliveryStatus: safeRole === 'delivery' ? (subdocsReady ? 'pending' : null) : null,
           issue: null,
         };
         applyResolved(user, resolved);

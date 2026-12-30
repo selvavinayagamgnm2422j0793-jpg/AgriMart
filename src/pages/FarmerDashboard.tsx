@@ -12,6 +12,7 @@ import {
   Menu,
   Package,
   Plus,
+  RefreshCw,
   ShieldAlert,
   ShoppingBag,
   Sprout,
@@ -34,8 +35,9 @@ import { useMarketplace } from '../context/MarketplaceContext';
 import {
   fetchFarmerProducts,
   fetchFarmerSellerOrders,
-  fetchOwnFarmerProfile,
-  fetchStoreById,
+  submitFarmerApplication,
+  subscribeOwnFarmerProfile,
+  subscribeOwnStore,
   updateSellerOrderStatus,
   updateStoreDetails,
 } from '../services/marketplaceService';
@@ -87,6 +89,9 @@ export function FarmerDashboard({ initialTab, navigate }: FarmerDashboardProps) 
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
 
   const [farmerProfile, setFarmerProfile] = useState<FarmerProfile | null>(null);
+  const [farmerProfileLoaded, setFarmerProfileLoaded] = useState(false);
+  const [farmerProfileError, setFarmerProfileError] = useState('');
+  const [profileSubKey, setProfileSubKey] = useState(0);
   const [store, setStore] = useState<Store | null>(null);
   const [products, setProducts] = useState<Product[]>([]);
   const [orders, setOrders] = useState<SellerOrder[]>([]);
@@ -97,6 +102,19 @@ export function FarmerDashboard({ initialTab, navigate }: FarmerDashboardProps) 
     name: string;
     mode: 'created' | 'updated';
   } | null>(null);
+
+  // Missing-profile Farm Verification recovery form (never pre-fills invented farm details)
+  const [verifyFullName, setVerifyFullName] = useState('');
+  const [verifyMobile, setVerifyMobile] = useState('');
+  const [verifyFarmName, setVerifyFarmName] = useState('');
+  const [verifyFarmAddress, setVerifyFarmAddress] = useState('');
+  const [verifyState, setVerifyState] = useState('Tamil Nadu');
+  const [verifyDistrict, setVerifyDistrict] = useState('Thanjavur');
+  const [verifyVillage, setVerifyVillage] = useState('');
+  const [verifyPinCode, setVerifyPinCode] = useState('');
+  const [verifyFarmType, setVerifyFarmType] = useState(FARM_TYPES[0]);
+  const [verifySubmitting, setVerifySubmitting] = useState(false);
+  const [verifyError, setVerifyError] = useState('');
 
   // My Profile / Farm Store Form
   const [storeName, setStoreName] = useState('');
@@ -131,31 +149,12 @@ export function FarmerDashboard({ initialTab, navigate }: FarmerDashboardProps) 
     if (!firebaseUser) return;
     setLoading(true);
     try {
-      const [fp, st, prods, ords] = await Promise.all([
-        fetchOwnFarmerProfile(firebaseUser.uid),
-        fetchStoreById(firebaseUser.uid).catch(() => null),
+      const [prods, ords] = await Promise.all([
         fetchFarmerProducts(firebaseUser.uid),
         fetchFarmerSellerOrders(firebaseUser.uid),
       ]);
-      setFarmerProfile(fp);
-      setStore(st);
       setProducts(prods);
       setOrders(ords);
-      if (st) {
-        setStoreName(st.storeName);
-        setStoreOwner(st.ownerName);
-        setStoreDesc(st.description || '');
-        setStoreState(st.state);
-        setStoreDistrict(st.district);
-        setStoreVillage(st.village || '');
-        setStoreType(st.farmType);
-      } else if (fp) {
-        setStoreName(fp.farmName || '');
-        setStoreOwner(fp.fullName || '');
-        setStoreState(fp.state || 'Tamil Nadu');
-        setStoreDistrict(fp.district || getDistrictsForState(fp.state || 'Tamil Nadu')[0] || '');
-        setStoreVillage(fp.village || '');
-      }
     } finally {
       setLoading(false);
     }
@@ -165,6 +164,74 @@ export function FarmerDashboard({ initialTab, navigate }: FarmerDashboardProps) 
     void loadData();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [firebaseUser?.uid]);
+
+  // Seed only real identity fields into recovery form when available
+  useEffect(() => {
+    if (profile?.fullName && !verifyFullName) {
+      setVerifyFullName(profile.fullName);
+    } else if (firebaseUser?.displayName && !verifyFullName) {
+      setVerifyFullName(firebaseUser.displayName);
+    }
+    if (profile?.phone && !verifyMobile) {
+      setVerifyMobile(profile.phone);
+    } else if (firebaseUser?.phoneNumber && !verifyMobile) {
+      setVerifyMobile(firebaseUser.phoneNumber);
+    }
+  }, [profile?.fullName, profile?.phone, firebaseUser?.displayName, firebaseUser?.phoneNumber, verifyFullName, verifyMobile]);
+
+  // Real-time listeners for farmerProfiles/{uid} and stores/{uid}
+  useEffect(() => {
+    if (!firebaseUser) return;
+    setFarmerProfileError('');
+    setFarmerProfileLoaded(false);
+
+    const unsubProfile = subscribeOwnFarmerProfile(
+      firebaseUser.uid,
+      (fp) => {
+        setFarmerProfile(fp);
+        setFarmerProfileLoaded(true);
+        setFarmerProfileError('');
+        if (fp) {
+          setStoreName((prev) => prev || fp.farmName || '');
+          setStoreOwner((prev) => prev || fp.fullName || '');
+          setStoreState((prev) => prev || fp.state || 'Tamil Nadu');
+          setStoreDistrict(
+            (prev) => prev || fp.district || getDistrictsForState(fp.state || 'Tamil Nadu')[0] || ''
+          );
+          setStoreVillage((prev) => prev || fp.village || '');
+          setStoreType((prev) => prev || fp.farmType || FARM_TYPES[0]);
+        }
+      },
+      (err) => {
+        setFarmerProfileError(err.message || 'Unable to load your farmer verification status.');
+        setFarmerProfileLoaded(true);
+      }
+    );
+
+    const unsubStore = subscribeOwnStore(
+      firebaseUser.uid,
+      (st) => {
+        setStore(st);
+        if (st) {
+          setStoreName(st.storeName);
+          setStoreOwner(st.ownerName);
+          setStoreDesc(st.description || '');
+          setStoreState(st.state);
+          setStoreDistrict(st.district);
+          setStoreVillage(st.village || '');
+          setStoreType(st.farmType);
+        }
+      },
+      () => {
+        // Non-blocking until verification record exists
+      }
+    );
+
+    return () => {
+      unsubProfile();
+      unsubStore();
+    };
+  }, [firebaseUser, profileSubKey]);
 
   const nonArchivedProducts = useMemo(
     () => products.filter((p) => p.status !== 'archived'),
@@ -196,11 +263,14 @@ export function FarmerDashboard({ initialTab, navigate }: FarmerDashboardProps) 
     );
   }
 
-  const effectiveStatus = farmerProfile?.verificationStatus || farmerStatus || 'pending';
+  const hasMissingVerificationProfile =
+    !isAdmin && farmerProfileLoaded && !farmerProfileError && farmerProfile === null;
+  const effectiveStatus = farmerProfile?.verificationStatus || farmerStatus || null;
   const isAccountSuspended =
     !isAdmin && (profile?.status === 'suspended' || effectiveStatus === 'suspended');
   const isApproved = isAdmin || effectiveStatus === 'approved';
-  const isPendingApproval = !isAdmin && effectiveStatus === 'pending';
+  const isPendingApproval = !isAdmin && !hasMissingVerificationProfile && effectiveStatus === 'pending';
+  const isRejected = !isAdmin && !hasMissingVerificationProfile && effectiveStatus === 'rejected';
 
   if (!loading && isAccountSuspended) {
     return (
@@ -295,7 +365,7 @@ export function FarmerDashboard({ initialTab, navigate }: FarmerDashboardProps) 
     e.preventDefault();
     if (!isApproved) {
       pushToast(
-        `Your farmer account is ${effectiveStatus}. Profile updates are enabled once approved.`,
+        `Your farmer verification is ${effectiveStatus || 'incomplete'}. Profile updates are enabled once approved.`,
         'error'
       );
       return;
@@ -321,10 +391,75 @@ export function FarmerDashboard({ initialTab, navigate }: FarmerDashboardProps) 
     }
   };
 
+  const handleSubmitMissingVerification = async (e: FormEvent) => {
+    e.preventDefault();
+    setVerifyError('');
+    const cleanName = verifyFullName.trim();
+    const cleanMobile = verifyMobile.trim();
+    const cleanFarmName = verifyFarmName.trim();
+    const cleanAddress = verifyFarmAddress.trim();
+    const cleanVillage = verifyVillage.trim();
+    const cleanPin = verifyPinCode.replace(/\D/g, '').slice(0, 6);
+
+    if (cleanName.length < 2) {
+      setVerifyError('Please enter your full name (at least 2 characters).');
+      return;
+    }
+    if (cleanMobile.length < 7) {
+      setVerifyError('Please enter a valid mobile number (at least 7 digits).');
+      return;
+    }
+    if (cleanFarmName.length < 2) {
+      setVerifyError('Please enter your Farm / Store Name.');
+      return;
+    }
+    if (cleanAddress.length < 4) {
+      setVerifyError('Please enter your full Farm Address (at least 4 characters).');
+      return;
+    }
+    if (cleanVillage.length < 1) {
+      setVerifyError('Please enter your Village / Town.');
+      return;
+    }
+    if (!/^\d{6}$/.test(cleanPin)) {
+      setVerifyError('Please enter a valid 6-digit Indian PIN code.');
+      return;
+    }
+
+    setVerifySubmitting(true);
+    try {
+      await submitFarmerApplication(
+        firebaseUser.uid,
+        (firebaseUser.email || profile?.email || '').trim().toLowerCase(),
+        {
+          fullName: cleanName,
+          mobile: cleanMobile,
+          farmName: cleanFarmName,
+          farmAddress: cleanAddress,
+          state: verifyState,
+          district: verifyDistrict,
+          village: cleanVillage,
+          pinCode: cleanPin,
+          farmType: verifyFarmType,
+        }
+      );
+      pushToast('Farm verification submitted! It is now visible to Admin in real time.', 'success');
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Could not submit farm verification details. Please check your connection and try again.';
+      setVerifyError(msg);
+      pushToast('Verification submission failed.', 'error');
+    } finally {
+      setVerifySubmitting(false);
+    }
+  };
+
   const handleOrderStatus = async (so: SellerOrder, status: OrderStatus) => {
     if (!isApproved) {
       pushToast(
-        `Your farmer account is ${effectiveStatus}. Order updates require admin approval.`,
+        `Your farmer verification is ${effectiveStatus || 'incomplete'}. Order updates require admin approval.`,
         'error'
       );
       return;
@@ -510,24 +645,30 @@ export function FarmerDashboard({ initialTab, navigate }: FarmerDashboardProps) 
                 className={`inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-xl border ${
                   isApproved
                     ? 'bg-[#DCEED8]/70 border-[#78A85A]/40 text-[#174D32]'
-                    : isPendingApproval
-                      ? 'bg-[#F4E9D2] border-amber-300 text-[#7a4f01]'
-                      : 'bg-red-50 border-red-200 text-red-900'
+                    : isRejected || farmerProfileError
+                      ? 'bg-red-50 border-red-200 text-red-900'
+                      : 'bg-[#F4E9D2] border-amber-300 text-[#7a4f01]'
                 }`}
               >
                 {isApproved ? (
                   <CheckCircle2 className="w-3.5 h-3.5 text-[#78A85A]" />
-                ) : isPendingApproval ? (
-                  <Clock className="w-3.5 h-3.5 text-amber-700" />
-                ) : (
+                ) : isRejected ? (
                   <AlertCircle className="w-3.5 h-3.5 text-red-700" />
+                ) : (
+                  <Clock className="w-3.5 h-3.5 text-amber-700" />
                 )}
                 <span className="hidden sm:inline">
                   {isApproved
                     ? 'Approved Farmer'
-                    : isPendingApproval
-                      ? 'Pending Approval'
-                      : 'Rejected'}
+                    : hasMissingVerificationProfile
+                      ? 'Verification Required'
+                      : farmerProfileError
+                        ? 'Status Error'
+                        : isPendingApproval
+                          ? 'Pending Approval'
+                          : isRejected
+                            ? 'Rejected'
+                            : 'Checking Status'}
                 </span>
               </span>
             )}
@@ -544,34 +685,189 @@ export function FarmerDashboard({ initialTab, navigate }: FarmerDashboardProps) 
 
         {/* Page Body */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1320px] w-full mx-auto space-y-6">
-          {/* Account Verification Status Notice */}
-          {!isApproved && !isAdmin && (
+          {/* Explicit Firestore Read Error Banner */}
+          {!isAdmin && farmerProfileError && (
+            <div className="p-4 rounded-2xl border border-red-200 bg-red-50 text-red-900 text-xs sm:text-sm space-y-2.5">
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <p className="font-semibold">Unable to verify your farmer profile status</p>
+                  <p className="text-xs break-all">
+                    Could not read your <code>farmerProfiles</code> record from Firestore: {farmerProfileError}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setProfileSubKey((k) => k + 1)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-red-700 hover:bg-red-800 text-white text-xs font-semibold cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Retry Status Check
+              </button>
+            </div>
+          )}
+
+          {/* Missing Farmer Verification Profile Recovery Flow (No duplicate accounts, no invented farm data) */}
+          {hasMissingVerificationProfile && (
+            <form
+              onSubmit={(e) => void handleSubmitMissingVerification(e)}
+              className="p-5 sm:p-6 rounded-2xl border border-amber-300 bg-[#F4E9D2]/75 text-[#174D32] space-y-4 shadow-sm"
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-5 h-5 text-amber-800 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <p className="font-display text-base font-bold text-[#174D32]">
+                    Complete Farm Verification to Appear in Admin Review
+                  </p>
+                  <p className="text-xs text-[#5f3d00] leading-relaxed">
+                    Your account status is <strong>{profile?.status === 'suspended' ? 'Suspended' : 'Active'}</strong>, but your farm verification record is missing from Firestore — so it does not yet appear in the Admin Farmer Verification list. Enter your real farm details below to submit your application under your existing account ({firebaseUser.email}).
+                  </p>
+                </div>
+              </div>
+
+              {verifyError && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800">
+                  {verifyError}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                <input
+                  required
+                  value={verifyFullName}
+                  onChange={(e) => setVerifyFullName(e.target.value)}
+                  placeholder="Farmer Full Name"
+                  className="px-3.5 py-2.5 rounded-xl border border-[#174D32]/20 bg-white text-sm text-[#174D32]"
+                />
+                <input
+                  required
+                  value={verifyMobile}
+                  onChange={(e) => setVerifyMobile(e.target.value)}
+                  placeholder="Mobile Number"
+                  className="px-3.5 py-2.5 rounded-xl border border-[#174D32]/20 bg-white text-sm text-[#174D32]"
+                />
+                <input
+                  required
+                  value={verifyFarmName}
+                  onChange={(e) => setVerifyFarmName(e.target.value)}
+                  placeholder="Farm / Store Name"
+                  className="px-3.5 py-2.5 rounded-xl border border-[#174D32]/20 bg-white text-sm text-[#174D32]"
+                />
+                <input
+                  required
+                  value={verifyFarmAddress}
+                  onChange={(e) => setVerifyFarmAddress(e.target.value)}
+                  placeholder="Full Farm Address"
+                  className="px-3.5 py-2.5 rounded-xl border border-[#174D32]/20 bg-white text-sm text-[#174D32] sm:col-span-2"
+                />
+                <select
+                  value={verifyFarmType}
+                  onChange={(e) => setVerifyFarmType(e.target.value)}
+                  className="px-3.5 py-2.5 rounded-xl border border-[#174D32]/20 bg-white text-sm text-[#174D32]"
+                >
+                  {FARM_TYPES.map((ft) => (
+                    <option key={ft} value={ft}>
+                      {ft}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={verifyState}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setVerifyState(next);
+                    setVerifyDistrict(getDistrictsForState(next)[0] || '');
+                  }}
+                  className="px-3.5 py-2.5 rounded-xl border border-[#174D32]/20 bg-white text-sm text-[#174D32]"
+                >
+                  {INDIAN_STATES.map((st) => (
+                    <option key={st} value={st}>
+                      {st}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={verifyDistrict}
+                  onChange={(e) => setVerifyDistrict(e.target.value)}
+                  className="px-3.5 py-2.5 rounded-xl border border-[#174D32]/20 bg-white text-sm text-[#174D32]"
+                >
+                  {getDistrictsForState(verifyState).map((d) => (
+                    <option key={d} value={d}>
+                      {d}
+                    </option>
+                  ))}
+                </select>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    required
+                    value={verifyVillage}
+                    onChange={(e) => setVerifyVillage(e.target.value)}
+                    placeholder="Village / Town"
+                    className="px-3 py-2.5 rounded-xl border border-[#174D32]/20 bg-white text-sm text-[#174D32]"
+                  />
+                  <input
+                    required
+                    maxLength={6}
+                    value={verifyPinCode}
+                    onChange={(e) => setVerifyPinCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="PIN Code"
+                    className="px-3 py-2.5 rounded-xl border border-[#174D32]/20 bg-white text-sm text-[#174D32] tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <span className="text-[11px] text-[#5f3d00]">
+                  Submitting creates your official <code>farmerProfiles</code> &amp; pending store records linked to UID <span className="font-mono">{firebaseUser.uid.slice(0, 10)}…</span>.
+                </span>
+                <button
+                  type="submit"
+                  disabled={verifySubmitting}
+                  className="px-5 py-2.5 rounded-xl bg-[#174D32] hover:bg-[#174D32]/90 text-white text-xs sm:text-sm font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {verifySubmitting ? 'Submitting...' : 'Submit Farm Verification'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* Account Verification Status Notice (only when farmerProfile exists) */}
+          {!isApproved && !isAdmin && !hasMissingVerificationProfile && !farmerProfileError && farmerProfile && (
             <div
               className={`p-4 rounded-2xl border text-xs sm:text-sm ${
-                effectiveStatus === 'rejected'
+                isRejected
                   ? 'bg-red-50 border-red-200 text-red-900'
                   : 'bg-[#F4E9D2] border-amber-300 text-[#5f3d00]'
               }`}
             >
               <div className="flex items-start gap-2.5">
-                {effectiveStatus === 'rejected' ? (
+                {isRejected ? (
                   <AlertCircle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
                 ) : (
                   <Clock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
                 )}
-                <div>
+                <div className="space-y-1">
                   <p className="font-semibold">
-                    {effectiveStatus === 'rejected'
+                    {isRejected
                       ? 'Verification Rejected'
                       : 'Pending Admin Approval'}
                   </p>
-                  <p className="text-xs mt-1">
-                    {effectiveStatus === 'rejected'
+                  <p className="text-xs">
+                    {isRejected
                       ? 'Your farmer verification was rejected. Review the admin note below.'
-                      : 'Your farmer account is active (not suspended) and awaiting admin verification. You can prepare and publish your product listings below.'}
+                      : 'Your farm verification application is submitted and awaiting admin review. Status updates here automatically in real time once reviewed.'}
                   </p>
+                  <div className="flex flex-wrap gap-2 pt-0.5 text-[11px] font-semibold">
+                    <span className="px-2 py-0.5 rounded bg-white/80 border border-current/20">
+                      Account Status: {profile?.status === 'suspended' ? 'Suspended' : 'Active'}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-white/80 border border-current/20">
+                      Verification Status: {isRejected ? 'Rejected' : 'Pending'}
+                    </span>
+                  </div>
                   {farmerProfile?.adminNote && (
-                    <p className="text-xs mt-1 font-medium">Admin note: {farmerProfile.adminNote}</p>
+                    <p className="text-xs pt-0.5 font-medium">Admin note: {farmerProfile.adminNote}</p>
                   )}
                 </div>
               </div>

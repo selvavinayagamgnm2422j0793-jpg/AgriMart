@@ -5,6 +5,7 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   orderBy,
   query,
   runTransaction,
@@ -13,6 +14,7 @@ import {
   updateDoc,
   where,
   type DocumentData,
+  type Unsubscribe,
 } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import {
@@ -433,10 +435,54 @@ export async function fetchOwnFarmerProfile(userId: string): Promise<FarmerProfi
   try {
     const snap = await getDoc(doc(db, 'farmerProfiles', userId));
     if (!snap.exists()) return null;
-    return snap.data() as FarmerProfile;
-  } catch {
-    return null;
+    const data = snap.data() as FarmerProfile;
+    return { ...data, userId: data.userId || snap.id };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `farmerProfiles/${userId}`);
   }
+}
+
+export function subscribeOwnFarmerProfile(
+  userId: string,
+  onData: (profile: FarmerProfile | null) => void,
+  onError?: (error: Error) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'farmerProfiles', userId),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      const data = snap.data() as FarmerProfile;
+      onData({ ...data, userId: data.userId || snap.id });
+    },
+    (err) => {
+      console.error(`Real-time farmerProfiles/${userId} listener error:`, err);
+      onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  );
+}
+
+export function subscribeOwnStore(
+  storeId: string,
+  onData: (store: Store | null) => void,
+  onError?: (error: Error) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'stores', storeId),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      onData({ id: snap.id, ...(snap.data() as Omit<Store, 'id'>) });
+    },
+    (err) => {
+      console.error(`Real-time stores/${storeId} listener error:`, err);
+      onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  );
 }
 
 export async function fetchFarmerProducts(sellerId: string): Promise<Product[]> {
@@ -1490,38 +1536,112 @@ export async function fetchAdminCollection<T extends DocumentData>(
   }
 }
 
+export function subscribeFarmerProfilesForAdmin(
+  onData: (farmers: Array<FarmerProfile & { id: string }>) => void,
+  onError?: (error: Error) => void,
+  max = 200
+): Unsubscribe {
+  return onSnapshot(
+    query(collection(db, 'farmerProfiles'), limit(max)),
+    (snap) => {
+      const list = snap.docs.map((d) => {
+        const data = d.data() as FarmerProfile;
+        return { id: d.id, ...data, userId: data.userId || d.id };
+      });
+      onData(list);
+    },
+    (err) => {
+      console.error('Admin real-time farmerProfiles listener error:', err);
+      onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  );
+}
+
+export function subscribeUsersForAdmin(
+  onData: (users: Array<UserProfile & { id: string }>) => void,
+  onError?: (error: Error) => void,
+  max = 200
+): Unsubscribe {
+  return onSnapshot(
+    query(collection(db, 'users'), limit(max)),
+    (snap) => {
+      const list = snap.docs.map((d) => {
+        const data = d.data() as UserProfile;
+        return { id: d.id, ...data, uid: data.uid || d.id };
+      });
+      onData(list);
+    },
+    (err) => {
+      console.error('Admin real-time users listener error:', err);
+      onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  );
+}
+
 export async function adminSetFarmerVerification(
   farmer: FarmerProfile,
   status: VerificationStatus,
   adminNote: string
 ): Promise<void> {
+  const targetUid = farmer.userId;
   try {
-    await updateDoc(doc(db, 'farmerProfiles', farmer.userId), {
+    await updateDoc(doc(db, 'farmerProfiles', targetUid), {
       verificationStatus: status,
       adminNote: adminNote.slice(0, 300),
       updatedAt: serverTimestamp(),
     });
-    const storeSnap = await getDoc(doc(db, 'stores', farmer.userId));
+    const storeRef = doc(db, 'stores', targetUid);
+    const storeSnap = await getDoc(storeRef);
     if (storeSnap.exists()) {
-      await updateDoc(doc(db, 'stores', farmer.userId), {
+      await updateDoc(storeRef, {
         approved: status === 'approved',
         updatedAt: serverTimestamp(),
       });
+    } else if (
+      status === 'approved' &&
+      farmer.farmName &&
+      farmer.farmName.trim().length >= 2 &&
+      farmer.state &&
+      farmer.district &&
+      farmer.farmType
+    ) {
+      await setDoc(
+        storeRef,
+        stripUndefined({
+          sellerId: targetUid,
+          storeName: farmer.farmName.slice(0, 120),
+          ownerName: (farmer.fullName || 'Farmer').slice(0, 120),
+          description: `${farmer.farmType} located in ${farmer.village || farmer.district}, ${farmer.district}, ${farmer.state}.`.slice(0, 600),
+          state: farmer.state.slice(0, 80),
+          district: farmer.district.slice(0, 80),
+          village: farmer.village ? farmer.village.slice(0, 80) : undefined,
+          farmType: farmer.farmType.slice(0, 60),
+          approved: true,
+          rating: 0,
+          productCount: 0,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
     }
     await writeAuditLog(
       `farmer_${status}`,
       'farmerProfiles',
-      farmer.userId,
+      targetUid,
       `Set ${farmer.farmName} verification status to ${status}.`
     );
-    await createNotification(
-      farmer.userId,
-      `Seller application ${status}`,
-      adminNote || `Your farm store "${farmer.farmName}" status is now ${status}.`,
-      'verification'
-    );
+    try {
+      await createNotification(
+        targetUid,
+        `Seller application ${status}`,
+        adminNote || `Your farm store "${farmer.farmName}" status is now ${status}.`,
+        'verification'
+      );
+    } catch {
+      // Non-blocking: verification status update is already committed
+    }
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `farmerProfiles/${farmer.userId}`);
+    handleFirestoreError(err, OperationType.UPDATE, `farmerProfiles/${targetUid}`);
   }
 }
 

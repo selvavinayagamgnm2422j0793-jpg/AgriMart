@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
+  AlertCircle,
   Archive,
   BarChart3,
   Boxes,
@@ -9,6 +10,7 @@ import {
   IndianRupee,
   LayoutDashboard,
   LifeBuoy,
+  RefreshCw,
   Search,
   Settings,
   ShieldAlert,
@@ -49,6 +51,8 @@ import {
   deleteProduct,
   fetchAdminCollection,
   seedStarterCatalog,
+  subscribeFarmerProfilesForAdmin,
+  subscribeUsersForAdmin,
   updateProduct,
 } from '../services/marketplaceService';
 import {
@@ -136,6 +140,11 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
   const [productStatusFilter, setProductStatusFilter] = useState('all');
   const [reportRange, setReportRange] = useState<'all' | '7d' | '30d' | '90d' | 'year'>('all');
   const [actionBusy, setActionBusy] = useState(false);
+  const [farmersLoadError, setFarmersLoadError] = useState('');
+  const [usersLoadError, setUsersLoadError] = useState('');
+  const [farmerActionUid, setFarmerActionUid] = useState<string | null>(null);
+  const [farmerActionError, setFarmerActionError] = useState('');
+  const [liveSubKey, setLiveSubKey] = useState(0);
 
   const duplicateAccountWarnings = useMemo(() => {
     const emailMap = new Map<string, Array<UserProfile & { id: string }>>();
@@ -160,9 +169,7 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [u, f, dp, p, cat, o, so, sh, pay, com, po, cp, tk, aud] = await Promise.all([
-        fetchAdminCollection<UserProfile>('users'),
-        fetchAdminCollection<FarmerProfile>('farmerProfiles'),
+      const [dp, p, cat, o, so, sh, pay, com, po, cp, tk, aud] = await Promise.all([
         fetchAdminCollection<Omit<DeliveryPartner, 'id'>>('deliveryPartners'),
         fetchAdminCollection<Omit<Product, 'id'>>('products'),
         fetchAdminCollection<Omit<Category, 'id'>>('categories'),
@@ -176,8 +183,6 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
         fetchAdminCollection<Omit<SupportTicket, 'id'>>('supportTickets'),
         fetchAdminCollection<Omit<AuditLog, 'id'>>('auditLogs'),
       ]);
-      setUsers(u);
-      setFarmers(f);
       setPartners(dp);
       setProducts(p);
       setCategories(cat.sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0)));
@@ -198,9 +203,40 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
   useEffect(() => {
     if (!isAdmin) return;
     void loadAll();
-    const unsub = subscribeAllDeliveryRequestsForAdmin(setDeliveryRequests);
-    return () => unsub();
+    const unsubDelivery = subscribeAllDeliveryRequestsForAdmin(setDeliveryRequests);
+    return () => {
+      unsubDelivery();
+    };
   }, [isAdmin]);
+
+  // Real-time listeners for farmerProfiles and users so pending counts and approvals stay live
+  useEffect(() => {
+    if (!isAdmin) return;
+    setFarmersLoadError('');
+    setUsersLoadError('');
+    const unsubFarmers = subscribeFarmerProfilesForAdmin(
+      (list) => {
+        setFarmers(list);
+        setFarmersLoadError('');
+      },
+      (err) => {
+        setFarmersLoadError(err.message || 'Unable to load farmer verification records.');
+      }
+    );
+    const unsubUsers = subscribeUsersForAdmin(
+      (list) => {
+        setUsers(list);
+        setUsersLoadError('');
+      },
+      (err) => {
+        setUsersLoadError(err.message || 'Unable to load user accounts.');
+      }
+    );
+    return () => {
+      unsubFarmers();
+      unsubUsers();
+    };
+  }, [isAdmin, liveSubKey]);
 
   useEffect(() => {
     setStgForm(liveSettings);
@@ -735,82 +771,339 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
                 </div>
               )}
 
-              {tab === 'farmers' && (
-                <div className="bg-white border border-border-hairline rounded-2xl p-6 space-y-4">
-                  <h2 className="font-display text-xl font-bold">Farmer Verification & Sellers</h2>
-                  {farmers.length === 0 ? (
-                    <p className="text-sm text-charcoal-500">No farmer registrations submitted yet.</p>
-                  ) : (
-                    <div className="space-y-4">
-                      {farmers.map((f) => {
-                        const statusLabel =
-                          f.verificationStatus === 'approved'
-                            ? 'Approved'
-                            : f.verificationStatus === 'suspended'
-                              ? 'Suspended'
-                              : f.verificationStatus === 'rejected'
-                                ? 'Rejected'
-                                : 'Pending Approval';
-                        const statusStyle =
-                          f.verificationStatus === 'approved'
-                            ? 'bg-fresh-50 border-fresh-600/30 text-forest-900'
-                            : f.verificationStatus === 'suspended' || f.verificationStatus === 'rejected'
-                              ? 'bg-red-50 border-red-200 text-red-800'
-                              : 'bg-amber-50 border-amber-300 text-amber-900';
-                        return (
-                          <div key={f.id} className="p-4 rounded-xl bg-canvas-50 border border-border-hairline flex flex-col md:flex-row md:items-center justify-between gap-4">
-                            <div className="text-sm space-y-1">
-                              <p className="font-bold text-charcoal-900">
-                                {f.farmName} <span className="text-xs font-normal text-charcoal-500">· {f.fullName}</span>
+              {tab === 'farmers' && (() => {
+                const formatDate = (ts?: { seconds?: number } | null): string => {
+                  if (!ts || typeof ts.seconds !== 'number') return 'Date pending';
+                  return new Date(ts.seconds * 1000).toLocaleDateString('en-IN', {
+                    day: '2-digit',
+                    month: 'short',
+                    year: 'numeric',
+                  });
+                };
+
+                const userByUid = new Map(users.map((u) => [u.uid, u]));
+                const farmerProfileUids = new Set(farmers.map((f) => f.userId));
+                const missingProfileFarmers = users.filter(
+                  (u) => u.role === 'farmer' && !farmerProfileUids.has(u.uid)
+                );
+
+                const sortedFarmers = [...farmers].sort((a, b) => {
+                  const priority = (st: FarmerProfile['verificationStatus']) =>
+                    st === 'pending' ? 0 : st === 'rejected' ? 1 : st === 'approved' ? 2 : 3;
+                  const diff = priority(a.verificationStatus) - priority(b.verificationStatus);
+                  if (diff !== 0) return diff;
+                  return (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0);
+                });
+
+                const handleFarmerDecision = async (
+                  farmer: FarmerProfile & { id: string },
+                  nextStatus: FarmerProfile['verificationStatus'],
+                  note: string
+                ) => {
+                  setFarmerActionError('');
+                  setFarmerActionUid(farmer.userId);
+                  try {
+                    await adminSetFarmerVerification(farmer, nextStatus, note);
+                    await refreshCatalog();
+                    pushToast(
+                      `${farmer.farmName} marked ${nextStatus}.`,
+                      nextStatus === 'approved' ? 'success' : 'info'
+                    );
+                  } catch (err) {
+                    const msg =
+                      err instanceof Error
+                        ? err.message
+                        : `Failed to update verification status for ${farmer.farmName}.`;
+                    setFarmerActionError(msg);
+                    pushToast(`Could not update ${farmer.farmName}: check permissions.`, 'error');
+                  } finally {
+                    setFarmerActionUid(null);
+                  }
+                };
+
+                return (
+                  <div className="space-y-5">
+                    <div className="bg-white border border-border-hairline rounded-2xl p-6 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <h2 className="font-display text-xl font-bold text-charcoal-900">
+                            Farmer Verification &amp; Sellers
+                          </h2>
+                          <p className="text-xs text-charcoal-500 mt-0.5">
+                            Live Firestore updates · {metrics.pendingFarmers} pending · {metrics.approvedFarmers} approved · {farmers.length} total applications
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setLiveSubKey((k) => k + 1)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border-hairline bg-white hover:bg-canvas-50 text-xs font-semibold text-charcoal-700 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          Refresh Live Sync
+                        </button>
+                      </div>
+
+                      {farmerActionError && (
+                        <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 flex items-start gap-2.5">
+                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                          <div className="space-y-1">
+                            <p className="font-semibold">Unable to update farmer verification status</p>
+                            <p className="break-all">{farmerActionError}</p>
+                          </div>
+                        </div>
+                      )}
+
+                      {farmersLoadError ? (
+                        <div className="p-5 rounded-xl bg-red-50 border border-red-200 text-sm text-red-900 space-y-3">
+                          <div className="flex items-start gap-2.5">
+                            <AlertCircle className="w-5 h-5 text-red-700 shrink-0 mt-0.5" />
+                            <div className="space-y-1">
+                              <p className="font-bold">Failed to load farmer verification records</p>
+                              <p className="text-xs text-red-800 break-all">
+                                Firestore denied or could not complete the read on <code>farmerProfiles</code>: {farmersLoadError}
                               </p>
-                              <p className="text-xs text-charcoal-500">
-                                {f.farmType} · {f.village}, {f.district}, {f.state} ({f.pinCode}) · {f.mobile}
-                              </p>
-                              <span className={`inline-block mt-1 px-2.5 py-0.5 rounded-md border text-xs font-semibold ${statusStyle}`}>
-                                {statusLabel}
-                              </span>
-                            </div>
-                            <div className="flex flex-wrap gap-2 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => void adminSetFarmerVerification(f, 'approved', 'Approved by Admin').then(() => Promise.all([loadAll(), refreshCatalog()]))}
-                                className="px-3 py-1.5 rounded-lg bg-fresh-600 text-white text-xs font-semibold cursor-pointer"
-                              >
-                                {f.verificationStatus === 'suspended' ? 'Reactivate & Approve' : 'Approve'}
-                              </button>
-                              {f.verificationStatus === 'suspended' && (
-                                <button
-                                  type="button"
-                                  onClick={() => void adminSetFarmerVerification(f, 'pending', 'Moved back to pending review by Admin').then(() => Promise.all([loadAll(), refreshCatalog()]))}
-                                  className="px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 text-xs font-semibold cursor-pointer"
-                                >
-                                  Move to Pending
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => void adminSetFarmerVerification(f, 'rejected', 'Rejected — verify farm docs').then(loadAll)}
-                                className="px-3 py-1.5 rounded-lg bg-red-700 text-white text-xs font-semibold cursor-pointer"
-                              >
-                                Reject
-                              </button>
-                              {f.verificationStatus !== 'suspended' && (
-                                <button
-                                  type="button"
-                                  onClick={() => setPendingFarmerSuspend(f)}
-                                  className="px-3 py-1.5 rounded-lg border border-border-hairline bg-white text-charcoal-700 text-xs font-semibold cursor-pointer"
-                                >
-                                  Suspend
-                                </button>
-                              )}
                             </div>
                           </div>
-                        );
-                      })}
+                          <button
+                            type="button"
+                            onClick={() => setLiveSubKey((k) => k + 1)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-red-700 hover:bg-red-800 text-white text-xs font-semibold cursor-pointer"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            Retry Connection
+                          </button>
+                        </div>
+                      ) : sortedFarmers.length === 0 ? (
+                        <div className="p-5 rounded-xl bg-canvas-50 border border-border-hairline text-sm text-charcoal-600 space-y-1">
+                          <p className="font-semibold text-charcoal-900">
+                            No completed farmer verification records found in <code>farmerProfiles</code>.
+                          </p>
+                          <p className="text-xs text-charcoal-500">
+                            {missingProfileFarmers.length > 0
+                              ? `${missingProfileFarmers.length} registered farmer account(s) are listed below without submitted farm verification details.`
+                              : 'Newly registered farmers will appear here automatically once they submit their farm verification details.'}
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="space-y-4">
+                          {sortedFarmers.map((f) => {
+                            const linkedUser = userByUid.get(f.userId);
+                            const accountStatus = linkedUser?.status;
+                            const isRowBusy = farmerActionUid === f.userId;
+
+                            const statusLabel =
+                              f.verificationStatus === 'approved'
+                                ? 'Approved'
+                                : f.verificationStatus === 'suspended'
+                                  ? 'Suspended'
+                                  : f.verificationStatus === 'rejected'
+                                    ? 'Rejected'
+                                    : 'Pending Approval';
+                            const statusStyle =
+                              f.verificationStatus === 'approved'
+                                ? 'bg-fresh-50 border-fresh-600/30 text-forest-900'
+                                : f.verificationStatus === 'suspended' || f.verificationStatus === 'rejected'
+                                  ? 'bg-red-50 border-red-200 text-red-800'
+                                  : 'bg-amber-50 border-amber-300 text-amber-900';
+
+                            return (
+                              <div
+                                key={f.id}
+                                className="p-4 rounded-xl bg-canvas-50 border border-border-hairline flex flex-col lg:flex-row lg:items-start justify-between gap-4"
+                              >
+                                <div className="text-sm space-y-1.5 min-w-0">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <p className="font-bold text-charcoal-900">{f.farmName}</p>
+                                    <span className="text-xs font-medium text-charcoal-600">
+                                      · {f.fullName}
+                                    </span>
+                                    <span className={`inline-block px-2.5 py-0.5 rounded-md border text-[11px] font-semibold ${statusStyle}`}>
+                                      Verification: {statusLabel}
+                                    </span>
+                                    <span
+                                      className={`inline-block px-2.5 py-0.5 rounded-md border text-[11px] font-semibold ${
+                                        accountStatus === 'suspended'
+                                          ? 'bg-red-50 border-red-200 text-red-800'
+                                          : accountStatus === 'active'
+                                            ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                                            : 'bg-white border-border-hairline text-charcoal-600'
+                                      }`}
+                                    >
+                                      Account: {accountStatus === 'suspended' ? 'Suspended' : accountStatus === 'active' ? 'Active' : 'Unlinked'}
+                                    </span>
+                                  </div>
+
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1 text-xs text-charcoal-700 pt-1">
+                                    <p>
+                                      <span className="font-semibold text-charcoal-900">Email:</span>{' '}
+                                      {f.email || linkedUser?.email || 'Not provided'}
+                                    </p>
+                                    <p>
+                                      <span className="font-semibold text-charcoal-900">Mobile:</span>{' '}
+                                      {f.mobile || linkedUser?.phone || 'Not provided'}
+                                    </p>
+                                    <p className="sm:col-span-2">
+                                      <span className="font-semibold text-charcoal-900">Farm Address:</span>{' '}
+                                      {f.farmAddress ? `${f.farmAddress}, ` : ''}
+                                      {f.village}, {f.district}, {f.state} ({f.pinCode})
+                                    </p>
+                                    <p>
+                                      <span className="font-semibold text-charcoal-900">Farm Type:</span>{' '}
+                                      {f.farmType}
+                                    </p>
+                                    <p>
+                                      <span className="font-semibold text-charcoal-900">Registered:</span>{' '}
+                                      {formatDate(f.createdAt)}
+                                    </p>
+                                  </div>
+
+                                  {f.documentName && (
+                                    <p className="text-xs text-charcoal-600">
+                                      <span className="font-semibold text-charcoal-900">Document:</span>{' '}
+                                      {f.documentUrl ? (
+                                        <a
+                                          href={f.documentUrl}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          className="text-forest-900 underline font-medium"
+                                        >
+                                          {f.documentName}
+                                        </a>
+                                      ) : (
+                                        f.documentName
+                                      )}
+                                    </p>
+                                  )}
+
+                                  {f.adminNote && (
+                                    <p className="text-xs text-charcoal-600 italic">
+                                      Admin note: {f.adminNote}
+                                    </p>
+                                  )}
+                                </div>
+
+                                <div className="flex flex-wrap gap-2 shrink-0">
+                                  <button
+                                    type="button"
+                                    disabled={isRowBusy || f.verificationStatus === 'approved'}
+                                    onClick={() =>
+                                      void handleFarmerDecision(f, 'approved', 'Approved by Admin')
+                                    }
+                                    className="px-3 py-1.5 rounded-lg bg-fresh-600 hover:bg-forest-900 text-white text-xs font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                                  >
+                                    {isRowBusy
+                                      ? 'Saving...'
+                                      : f.verificationStatus === 'suspended'
+                                        ? 'Reactivate & Approve'
+                                        : 'Approve'}
+                                  </button>
+                                  {(f.verificationStatus === 'suspended' || f.verificationStatus === 'rejected') && (
+                                    <button
+                                      type="button"
+                                      disabled={isRowBusy}
+                                      onClick={() =>
+                                        void handleFarmerDecision(
+                                          f,
+                                          'pending',
+                                          'Moved back to pending review by Admin'
+                                        )
+                                      }
+                                      className="px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 text-xs font-semibold cursor-pointer disabled:opacity-45"
+                                    >
+                                      Move to Pending
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    disabled={isRowBusy || f.verificationStatus === 'rejected'}
+                                    onClick={() =>
+                                      void handleFarmerDecision(
+                                        f,
+                                        'rejected',
+                                        'Rejected — please review and verify farm details'
+                                      )
+                                    }
+                                    className="px-3 py-1.5 rounded-lg bg-red-700 hover:bg-red-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                                  >
+                                    Reject
+                                  </button>
+                                  {f.verificationStatus !== 'suspended' && (
+                                    <button
+                                      type="button"
+                                      disabled={isRowBusy}
+                                      onClick={() => setPendingFarmerSuspend(f)}
+                                      className="px-3 py-1.5 rounded-lg border border-border-hairline bg-white hover:bg-canvas-100 text-charcoal-700 text-xs font-semibold cursor-pointer disabled:opacity-45"
+                                    >
+                                      Suspend
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
-                  )}
-                </div>
-              )}
+
+                    {(usersLoadError || missingProfileFarmers.length > 0) && (
+                      <div className="bg-white border border-amber-300 rounded-2xl p-6 space-y-3">
+                        <div className="flex items-start gap-2.5">
+                          <AlertCircle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                          <div>
+                            <h3 className="font-display text-base font-bold text-charcoal-900">
+                              Farmer Accounts Missing Verification Profile ({missingProfileFarmers.length})
+                            </h3>
+                            <p className="text-xs text-charcoal-600 mt-0.5">
+                              These user accounts have <code>role: farmer</code> in <code>users</code>, but do not yet have a corresponding <code>farmerProfiles</code> document. No farm details have been invented; ask the farmer to sign in and complete their Farm Verification form inside the Farmer Dashboard.
+                            </p>
+                          </div>
+                        </div>
+
+                        {usersLoadError && (
+                          <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800 break-all">
+                            Users listener error: {usersLoadError}
+                          </div>
+                        )}
+
+                        {missingProfileFarmers.length > 0 && (
+                          <div className="space-y-2.5">
+                            {missingProfileFarmers.map((u) => (
+                              <div
+                                key={u.uid}
+                                className="p-4 rounded-xl bg-amber-50/70 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                              >
+                                <div className="space-y-1">
+                                  <p className="font-bold text-charcoal-900">
+                                    {u.fullName}{' '}
+                                    <span className="font-normal text-charcoal-600">· {u.email}</span>
+                                  </p>
+                                  <p className="text-charcoal-700">
+                                    Mobile: {u.phone || 'Not provided'} · Registered: {formatDate(u.createdAt)} · UID: <span className="font-mono">{u.uid}</span>
+                                  </p>
+                                </div>
+                                <div className="flex flex-wrap gap-2 shrink-0">
+                                  <span className="px-2.5 py-0.5 rounded-md border border-amber-300 bg-white text-amber-900 font-semibold">
+                                    Verification: Missing Record
+                                  </span>
+                                  <span
+                                    className={`px-2.5 py-0.5 rounded-md border font-semibold ${
+                                      u.status === 'suspended'
+                                        ? 'border-red-200 bg-red-50 text-red-800'
+                                        : 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                                    }`}
+                                  >
+                                    Account: {u.status === 'suspended' ? 'Suspended' : 'Active'}
+                                  </span>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {tab === 'orders' && (
                 <div className="space-y-4">
@@ -1524,10 +1817,15 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
           const target = pendingFarmerSuspend;
           setActionBusy(true);
           void adminSetFarmerVerification(target, 'suspended', 'Suspended by Admin')
-            .then(() => Promise.all([loadAll(), refreshCatalog()]))
+            .then(() => refreshCatalog())
             .then(() => {
               pushToast(`${target.farmName} suspended.`, 'success');
               setPendingFarmerSuspend(null);
+            })
+            .catch((err) => {
+              const msg = err instanceof Error ? err.message : 'Failed to suspend farmer.';
+              setFarmerActionError(msg);
+              pushToast(`Could not suspend ${target.farmName}.`, 'error');
             })
             .finally(() => setActionBusy(false));
         }}
