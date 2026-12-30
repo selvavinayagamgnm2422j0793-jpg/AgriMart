@@ -646,7 +646,8 @@ export default function FarmHero3D() {
 
     let frameId = 0;
     let disposed = false;
-    const clock = new THREE.Clock();
+    const timer = new THREE.Timer();
+    timer.connect(document);
 
     function afterDraw(cb: () => void) {
       const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -674,8 +675,9 @@ export default function FarmHero3D() {
 
     function tick() {
       if (disposed) return;
-      const delta = Math.min(clock.getDelta(), 0.05);
-      const t = clock.elapsedTime;
+      timer.update();
+      const delta = Math.min(timer.getDelta(), 0.05);
+      const t = timer.getElapsed();
 
       // Smooth damped camera parallax
       camera.position.x = THREE.MathUtils.damp(camera.position.x, baseCamX + pointerX * 0.65, 3.2, delta);
@@ -731,6 +733,7 @@ export default function FarmHero3D() {
       container.removeEventListener('pointermove', onPointerMove);
       container.removeEventListener('pointerleave', onPointerLeave);
       renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
+      timer.dispose();
 
       scene.traverse((obj) => {
         if (obj instanceof THREE.Mesh || obj instanceof THREE.InstancedMesh || obj instanceof THREE.Points) {

@@ -46,8 +46,8 @@ export type AuthIssue =
   | 'email_unverified'
   | 'timeout';
 
-const AUTH_INIT_TIMEOUT_MS = 4000;
-const FIRESTORE_OP_TIMEOUT_MS = 6000;
+const AUTH_INIT_TIMEOUT_MS = 10000;
+const FIRESTORE_OP_TIMEOUT_MS = 10000;
 
 class TimeoutError extends Error {
   constructor(label: string) {
@@ -609,11 +609,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
+    let isMounted = true;
     let settled = false;
     const initTimer = window.setTimeout(() => {
-      if (!settled) {
+      if (!settled && isMounted) {
         settled = true;
-        console.warn('Firebase onAuthStateChanged did not respond in time; unlocking app UI.');
+        console.warn('Firebase onAuthStateChanged did not respond within 10s; unlocking app UI.');
+        if (auth.currentUser) {
+          setAuthIssue('timeout');
+        }
         setRoleLoading(false);
         setAuthReady(true);
       }
@@ -624,12 +628,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       unsub = onAuthStateChanged(
         auth,
         (user) => {
+          if (!isMounted) return;
           settled = true;
           window.clearTimeout(initTimer);
           if (manualFlowRef.current) return;
           void hydrateUser(user);
         },
         (err) => {
+          if (!isMounted) return;
           settled = true;
           window.clearTimeout(initTimer);
           console.warn('Firebase Auth listener error:', err);
@@ -648,6 +654,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     return () => {
+      isMounted = false;
       window.clearTimeout(initTimer);
       if (unsub) unsub();
     };
