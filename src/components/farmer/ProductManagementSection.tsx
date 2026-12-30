@@ -1,27 +1,26 @@
 import { useMemo, useState } from 'react';
 import {
-  AlertTriangle,
+  Archive,
   ExternalLink,
-  Loader2,
   Minus,
   Package,
   Pencil,
   Plus,
   RefreshCw,
   Search,
-  Trash2,
 } from 'lucide-react';
+import { ConfirmDialog } from '../ConfirmDialog';
 import { SafeImage } from '../SafeImage';
 import { FARMER_PRODUCT_CATEGORIES } from '../../constants/indiaLocations';
 import {
-  deleteProduct,
-  deleteProductImageByUrl,
+  archiveProduct,
   updateProduct,
+  updateProductPrice,
   updateProductStock,
 } from '../../services/marketplaceService';
 import { computeDiscountPercent, type Product } from '../../types';
 
-export type ProductViewFilter = 'all' | 'active' | 'out-of-stock';
+export type ProductViewFilter = 'all' | 'active' | 'out-of-stock' | 'archived';
 
 interface ProductManagementSectionProps {
   products: Product[];
@@ -49,19 +48,21 @@ export function ProductManagementSection({
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('');
   const [stockDrafts, setStockDrafts] = useState<Record<string, string>>({});
+  const [priceDrafts, setPriceDrafts] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Product | null>(null);
   const [deleting, setDeleting] = useState(false);
 
   const counts = useMemo(() => {
-    const activeCount = products.filter((p) => p.status === 'active' && p.stock > 0).length;
-    const outCount = products.filter((p) => p.stock <= 0).length;
-    const lowCount = products.filter((p) => p.stock > 0 && p.stock <= 5).length;
+    const nonArchived = products.filter((p) => p.status !== 'archived');
+    const activeCount = nonArchived.filter((p) => p.status === 'active' && p.stock > 0).length;
+    const outCount = nonArchived.filter((p) => p.stock <= 0).length;
+    const archivedCount = products.filter((p) => p.status === 'archived').length;
     return {
-      all: products.length,
+      all: nonArchived.length,
       active: activeCount,
       outOfStock: outCount,
-      lowStock: lowCount,
+      archived: archivedCount,
     };
   }, [products]);
 
@@ -69,8 +70,13 @@ export function ProductManagementSection({
     const q = search.trim().toLowerCase();
     return products
       .filter((p) => {
-        if (viewFilter === 'active' && !(p.status === 'active' && p.stock > 0)) return false;
-        if (viewFilter === 'out-of-stock' && p.stock > 0) return false;
+        if (viewFilter === 'archived') {
+          if (p.status !== 'archived') return false;
+        } else {
+          if (p.status === 'archived') return false;
+          if (viewFilter === 'active' && !(p.status === 'active' && p.stock > 0)) return false;
+          if (viewFilter === 'out-of-stock' && p.stock > 0) return false;
+        }
         if (categoryFilter && p.categoryName.toLowerCase() !== categoryFilter.toLowerCase()) {
           return false;
         }
@@ -85,7 +91,11 @@ export function ProductManagementSection({
         }
         return true;
       })
-      .sort((a, b) => (b.updatedAt?.seconds || b.createdAt?.seconds || 0) - (a.updatedAt?.seconds || a.createdAt?.seconds || 0));
+      .sort(
+        (a, b) =>
+          (b.updatedAt?.seconds || b.createdAt?.seconds || 0) -
+          (a.updatedAt?.seconds || a.createdAt?.seconds || 0)
+      );
   }, [products, viewFilter, categoryFilter, search]);
 
   const handleSaveStock = async (product: Product, nextValue?: number) => {
@@ -136,19 +146,46 @@ export function ProductManagementSection({
     }
   };
 
+  const handleSavePrice = async (product: Product) => {
+    const raw = priceDrafts[product.id];
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      onNotify('Enter a valid positive selling price.', 'error');
+      return;
+    }
+    setBusyId(product.id);
+    try {
+      const updated = await updateProductPrice(product.id, parsed, product.mrp);
+      setPriceDrafts((prev) => {
+        const copy = { ...prev };
+        delete copy[product.id];
+        return copy;
+      });
+      await onRefresh();
+      onNotify(
+        `Price updated to ₹${updated.price}${updated.discountPercent > 0 ? ` (${updated.discountPercent}% off)` : ''}. Historical orders keep original pricing.`,
+        'success'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to update price.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
     setDeleting(true);
     try {
-      await deleteProduct(deleteTarget.id);
-      if (deleteTarget.images?.length) {
-        void Promise.all(deleteTarget.images.map((url) => deleteProductImageByUrl(url)));
-      }
-      onNotify(`Deleted "${deleteTarget.name}".`, 'info');
+      await archiveProduct(deleteTarget.id);
+      onNotify(
+        `"${deleteTarget.name}" archived (removed from marketplace while preserving past order records).`,
+        'info'
+      );
       setDeleteTarget(null);
       await onRefresh();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to delete product.', 'error');
+      onNotify(err instanceof Error ? err.message : 'Failed to archive product.', 'error');
     } finally {
       setDeleting(false);
     }
@@ -158,6 +195,9 @@ export function ProductManagementSection({
     { id: 'all', label: 'My Products', count: counts.all },
     { id: 'active', label: 'Active Products', count: counts.active },
     { id: 'out-of-stock', label: 'Out of Stock', count: counts.outOfStock },
+    ...(counts.archived > 0
+      ? [{ id: 'archived' as const, label: 'Archived', count: counts.archived }]
+      : []),
   ];
 
   return (
@@ -335,13 +375,37 @@ export function ProductManagementSection({
                       </td>
 
                       <td className="py-3.5 pr-4 tabular-nums">
-                        <p className="font-semibold text-charcoal-900">
-                          ₹{p.price} <span className="text-xs font-normal text-charcoal-500">/ {p.unit}</span>
-                        </p>
-                        <div className="flex items-center gap-1.5 text-xs mt-0.5">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-semibold text-charcoal-700">₹</span>
+                          <input
+                            type="number"
+                            min={1}
+                            step="0.5"
+                            disabled={isBusy || p.status === 'archived'}
+                            value={priceDrafts[p.id] ?? String(p.price)}
+                            onChange={(e) =>
+                              setPriceDrafts((prev) => ({ ...prev, [p.id]: e.target.value }))
+                            }
+                            aria-label={`Selling price for ${p.name}`}
+                            className="w-20 px-2 py-1 rounded-lg border border-border-hairline bg-white text-xs font-semibold tabular-nums"
+                          />
+                          <span className="text-[11px] text-charcoal-500">/ {p.unit}</span>
+                          {priceDrafts[p.id] !== undefined &&
+                            Number(priceDrafts[p.id]) !== p.price && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleSavePrice(p)}
+                                className="px-2 py-1 rounded-lg bg-forest-900 text-white text-[11px] font-semibold cursor-pointer"
+                              >
+                                Save
+                              </button>
+                            )}
+                        </div>
+                        <div className="flex items-center gap-1.5 text-xs mt-1">
                           {p.mrp && p.mrp > p.price ? (
                             <>
-                              <span className="text-charcoal-500 line-through">₹{p.mrp}</span>
+                              <span className="text-charcoal-500 line-through">MRP ₹{p.mrp}</span>
                               <span className="text-fresh-600 font-semibold">{discountPct}% off</span>
                             </>
                           ) : (
@@ -408,14 +472,25 @@ export function ProductManagementSection({
                               {p.status}
                             </span>
                           )}
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => void handleToggleStatus(p)}
-                            className="text-[11px] font-medium text-forest-900 hover:underline cursor-pointer disabled:opacity-40"
-                          >
-                            {p.status === 'active' ? 'Hide listing' : 'Publish live'}
-                          </button>
+                          {p.status !== 'archived' ? (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleToggleStatus(p)}
+                              className="text-[11px] font-medium text-forest-900 hover:underline cursor-pointer disabled:opacity-40"
+                            >
+                              {p.status === 'active' ? 'Hide listing' : 'Publish live'}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleToggleStatus(p)}
+                              className="text-[11px] font-medium text-leaf-700 hover:underline cursor-pointer disabled:opacity-40"
+                            >
+                              Restore live
+                            </button>
+                          )}
                         </div>
                       </td>
 
@@ -439,15 +514,17 @@ export function ProductManagementSection({
                           >
                             <Pencil className="w-4 h-4" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => setDeleteTarget(p)}
-                            className="p-2 rounded-lg text-charcoal-500 hover:text-red-600 hover:bg-red-50 cursor-pointer"
-                            title="Delete Product"
-                            aria-label={`Delete ${p.name}`}
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                          {p.status !== 'archived' && (
+                            <button
+                              type="button"
+                              onClick={() => setDeleteTarget(p)}
+                              className="p-2 rounded-lg text-charcoal-500 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                              title="Archive / Remove Product"
+                              aria-label={`Archive ${p.name}`}
+                            >
+                              <Archive className="w-4 h-4" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -459,51 +536,21 @@ export function ProductManagementSection({
         )}
       </div>
 
-      {/* Delete Confirmation Modal (no window.confirm) */}
-      {deleteTarget && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-forest-950/50 backdrop-blur-[2px] p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="delete-modal-title"
-        >
-          <div className="bg-white border border-border-hairline rounded-2xl shadow-xl max-w-md w-full p-6 space-y-4">
-            <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-red-50 text-red-700 flex items-center justify-center shrink-0">
-                <AlertTriangle className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 id="delete-modal-title" className="font-display text-lg font-bold text-charcoal-900">
-                  Delete Product?
-                </h3>
-                <p className="text-sm text-charcoal-500 mt-1">
-                  This will permanently remove <strong>{deleteTarget.name}</strong> from your inventory and the customer marketplace.
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2.5 pt-2">
-              <button
-                type="button"
-                disabled={deleting}
-                onClick={() => setDeleteTarget(null)}
-                className="px-4 py-2 rounded-xl border border-border-hairline bg-white hover:bg-earth-50 text-xs font-semibold text-charcoal-900 cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={deleting}
-                onClick={() => void handleConfirmDelete()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-red-700 hover:bg-red-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
-              >
-                {deleting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
-                {deleting ? 'Deleting...' : 'Delete Product'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title="Archive Product?"
+        description={
+          deleteTarget
+            ? `Remove "${deleteTarget.name}" from the live marketplace? It will be archived so all historical customer orders remain intact. You can restore it anytime from the Archived tab.`
+            : ''
+        }
+        confirmLabel="Archive Product"
+        cancelLabel="Cancel"
+        destructive
+        busy={deleting}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => void handleConfirmDelete()}
+      />
     </div>
   );
 }

@@ -1,4 +1,5 @@
-import { CheckCircle2, Clock, MapPin, Navigation, Phone, Truck, User } from 'lucide-react';
+import { CheckCircle2, Clock, Lock, MapPin, Navigation, Phone, Truck, User } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
 import { formatDeliveryStatusLabel } from '../services/deliveryService';
 import type { DeliveryRequest, Order, TrackingEvent } from '../types';
 
@@ -8,35 +9,29 @@ interface OrderTrackingTimelineProps {
   events: TrackingEvent[];
 }
 
-const STEPS = [
-  { key: 'order_placed', label: 'Order Placed' },
-  { key: 'payment_confirmed', label: 'Payment Confirmed' },
-  { key: 'accepted', label: 'Delivery Partner Assigned' },
-  { key: 'picked_up', label: 'Order Picked Up' },
-  { key: 'out_for_delivery', label: 'Out for Delivery' },
-  { key: 'delivered', label: 'Delivered' },
-] as const;
-
 function getCompletedStepIndex(
   order: Order,
   request: DeliveryRequest | undefined,
-  events: TrackingEvent[]
+  events: TrackingEvent[],
+  stepKeys: string[]
 ): number {
   const status = request?.status || order.deliveryStatus || 'pending';
   const eventSet = new Set(events.map((e) => e.status));
 
+  const idxOf = (k: string) => Math.max(0, stepKeys.indexOf(k));
+
   if (status === 'delivered' || order.orderStatus === 'Delivered' || eventSet.has('delivered')) {
-    return 5;
+    return idxOf('delivered');
   }
   if (
     status === 'out_for_delivery' ||
     order.orderStatus === 'Out for Delivery' ||
     eventSet.has('out_for_delivery')
   ) {
-    return 4;
+    return idxOf('out_for_delivery');
   }
   if (status === 'picked_up' || order.orderStatus === 'Picked Up' || eventSet.has('picked_up')) {
-    return 3;
+    return idxOf('picked_up');
   }
   if (
     status === 'accepted' ||
@@ -44,14 +39,16 @@ function getCompletedStepIndex(
     Boolean(request?.assignedPartnerId || order.assignedPartnerId) ||
     eventSet.has('accepted')
   ) {
-    return 2;
+    return idxOf('accepted');
+  }
+  if (order.orderStatus === 'Confirmed' || order.orderStatus === 'Processing' || order.orderStatus === 'Ready for Pickup') {
+    return idxOf('order_confirmed');
   }
   if (
     order.paymentStatus === 'paid' ||
-    order.paymentMethod === 'cod' ||
     eventSet.has('payment_confirmed')
   ) {
-    return 1;
+    return idxOf('payment_confirmed');
   }
   return 0;
 }
@@ -67,13 +64,33 @@ function formatEventTime(ts?: { seconds: number } | null): string {
 }
 
 export function OrderTrackingTimeline({ order, request, events }: OrderTrackingTimelineProps) {
+  const { t } = useTranslation();
   const partnerName = request?.assignedPartnerName || order.assignedPartnerName;
   const partnerPhone = request?.assignedPartnerPhone || order.assignedPartnerPhone;
   const currentStatus = request?.status || order.deliveryStatus || 'pending';
   const isCancelled = currentStatus === 'cancelled' || order.orderStatus === 'Cancelled';
   const estimatedDate = request?.estimatedDeliveryDate || order.estimatedDeliveryDate;
-  const activeStepIndex = isCancelled ? -1 : getCompletedStepIndex(order, request, events);
   const liveLocation = request?.liveLocation;
+
+  const includePaymentStep = order.paymentMethod === 'razorpay' || order.paymentStatus === 'paid';
+  const steps = [
+    { key: 'order_placed', label: t('stagePlaced') },
+    ...(includePaymentStep ? [{ key: 'payment_confirmed', label: t('stagePayment') }] : []),
+    { key: 'order_confirmed', label: t('stageConfirmed') },
+    { key: 'accepted', label: t('stageAssigned') },
+    { key: 'picked_up', label: t('stagePickedUp') },
+    { key: 'out_for_delivery', label: t('stageOutForDelivery') },
+    { key: 'delivered', label: t('stageDelivered') },
+  ];
+
+  const activeStepIndex = isCancelled
+    ? -1
+    : getCompletedStepIndex(
+        order,
+        request,
+        events,
+        steps.map((s) => s.key)
+      );
 
   return (
     <div className="bg-fresh-50/70 border border-mint-200 rounded-xl p-4 sm:p-5 space-y-4">
@@ -83,6 +100,10 @@ export function OrderTrackingTimeline({ order, request, events }: OrderTrackingT
           <span>Live Delivery Status:</span>
           <span className={isCancelled ? 'text-red-700' : 'text-leaf-700'}>
             {isCancelled ? 'Cancelled' : formatDeliveryStatusLabel(currentStatus)}
+          </span>
+          <span className="inline-flex items-center gap-1 text-[10px] font-medium text-charcoal-500 ml-1">
+            <Lock className="w-3 h-3" />
+            Read-only
           </span>
         </div>
         {estimatedDate && (
@@ -115,7 +136,7 @@ export function OrderTrackingTimeline({ order, request, events }: OrderTrackingT
       ) : (
         !isCancelled && (
           <p className="text-xs text-charcoal-500">
-            Awaiting an approved delivery partner to accept this request. Updates appear automatically.
+            Awaiting an approved delivery partner to accept this request. Updates synchronize automatically.
           </p>
         )
       )}
@@ -139,10 +160,14 @@ export function OrderTrackingTimeline({ order, request, events }: OrderTrackingT
         </div>
       )}
 
-      {/* 6-Step View-Only Order Tracking Timeline */}
+      {/* 7-Step View-Only Order Tracking Timeline */}
       {!isCancelled && (
-        <ol className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 pt-1">
-          {STEPS.map((step, idx) => {
+        <ol
+          className={`grid grid-cols-2 sm:grid-cols-4 ${
+            steps.length === 7 ? 'lg:grid-cols-7' : 'lg:grid-cols-6'
+          } gap-2 pt-1`}
+        >
+          {steps.map((step, idx) => {
             const done = idx <= activeStepIndex;
             const current = idx === activeStepIndex;
             const matchedEvent = events.find(
@@ -161,7 +186,7 @@ export function OrderTrackingTimeline({ order, request, events }: OrderTrackingT
                       : 'bg-white/60 border-border-hairline text-charcoal-500'
                 }`}
               >
-                <div className="flex items-center gap-1.5 mb-1">
+                <div className="flex items-center gap-1 mb-1">
                   <CheckCircle2
                     className={`w-3.5 h-3.5 shrink-0 ${
                       current ? 'text-mint-100' : done ? 'text-leaf-700' : 'text-charcoal-300'

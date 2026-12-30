@@ -1,16 +1,21 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
+  Archive,
   BarChart3,
   Boxes,
+  FileDown,
+  FileSpreadsheet,
   FileText,
   IndianRupee,
   LayoutDashboard,
   LifeBuoy,
+  Search,
   Settings,
   ShieldAlert,
   ShoppingBag,
   Sprout,
   Tag,
+  Trash2,
   Truck,
   Users,
 } from 'lucide-react';
@@ -23,6 +28,8 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { ConfirmDialog } from '../components/ConfirmDialog';
+import { auth } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useMarketplace } from '../context/MarketplaceContext';
 import {
@@ -37,10 +44,17 @@ import {
   adminSetFarmerVerification,
   adminUpdatePayoutStatus,
   adminUpdateUserRoleOrStatus,
+  archiveProduct,
   deleteProduct,
   fetchAdminCollection,
   seedStarterCatalog,
+  updateProduct,
 } from '../services/marketplaceService';
+import {
+  exportAdminReportCsv,
+  exportAdminReportPdf,
+  type AdminReportPayload,
+} from '../utils/pdfExport';
 import {
   EXTERNAL_DELIVERY_APP_URL,
   formatDeliveryStatusLabel,
@@ -106,11 +120,18 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
   const [payoutPeriod, setPayoutPeriod] = useState('Dec 2026');
   const [payoutMethod, setPayoutMethod] = useState('Bank NEFT');
   const [ticketReplies, setTicketReplies] = useState<Record<string, string>>({});
+  const [ticketStatuses, setTicketStatuses] = useState<Record<string, SupportTicket['status']>>({});
   const [pendingUserAction, setPendingUserAction] = useState<{
     user: UserProfile & { id: string };
     nextStatus: 'active' | 'suspended';
   } | null>(null);
   const [pendingFarmerSuspend, setPendingFarmerSuspend] = useState<(FarmerProfile & { id: string }) | null>(null);
+  const [pendingProductDelete, setPendingProductDelete] = useState<Product | null>(null);
+  const [userSearch, setUserSearch] = useState('');
+  const [userRoleFilter, setUserRoleFilter] = useState('all');
+  const [productSearch, setProductSearch] = useState('');
+  const [productStatusFilter, setProductStatusFilter] = useState('all');
+  const [reportRange, setReportRange] = useState<'all' | '7d' | '30d' | '90d' | 'year'>('all');
   const [actionBusy, setActionBusy] = useState(false);
 
   const loadAll = async () => {
@@ -192,6 +213,133 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
     }
     return Array.from(counts.entries()).map(([status, count]) => ({ status, count }));
   }, [sellerOrders]);
+
+  const filteredUsers = useMemo(() => {
+    const q = userSearch.trim().toLowerCase();
+    return users.filter((u) => {
+      if (userRoleFilter !== 'all' && u.role !== userRoleFilter) return false;
+      if (
+        q &&
+        !u.fullName.toLowerCase().includes(q) &&
+        !u.email.toLowerCase().includes(q) &&
+        !(u.phone || '').toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [users, userSearch, userRoleFilter]);
+
+  const filteredAdminProducts = useMemo(() => {
+    const q = productSearch.trim().toLowerCase();
+    return products.filter((p) => {
+      if (productStatusFilter !== 'all' && p.status !== productStatusFilter) return false;
+      if (
+        q &&
+        !p.name.toLowerCase().includes(q) &&
+        !p.storeName.toLowerCase().includes(q) &&
+        !p.categoryName.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [products, productSearch, productStatusFilter]);
+
+  const reportPayload: AdminReportPayload = useMemo(() => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const rangeStartSec =
+      reportRange === '7d'
+        ? nowSec - 7 * 86400
+        : reportRange === '30d'
+          ? nowSec - 30 * 86400
+          : reportRange === '90d'
+            ? nowSec - 90 * 86400
+            : reportRange === 'year'
+              ? Math.floor(new Date(new Date().getFullYear(), 0, 1).getTime() / 1000)
+              : 0;
+
+    const rangeLabel =
+      reportRange === '7d'
+        ? 'Last 7 Days'
+        : reportRange === '30d'
+          ? 'Last 30 Days'
+          : reportRange === '90d'
+            ? 'Last 90 Days'
+            : reportRange === 'year'
+              ? `Year ${new Date().getFullYear()}`
+              : 'All Time';
+
+    const scopedOrders = orders.filter((o) => (o.createdAt?.seconds || nowSec) >= rangeStartSec);
+    const scopedSellerOrders = sellerOrders.filter(
+      (s) => (s.createdAt?.seconds || nowSec) >= rangeStartSec
+    );
+
+    const completedOrders = scopedOrders.filter(
+      (o) => o.orderStatus === 'Delivered' || o.deliveryStatus === 'delivered'
+    ).length;
+    const cancelledOrders = scopedOrders.filter(
+      (o) => o.orderStatus === 'Cancelled' || o.deliveryStatus === 'cancelled'
+    ).length;
+    const totalRevenue = scopedOrders
+      .filter((o) => o.orderStatus !== 'Cancelled')
+      .reduce((sum, o) => sum + Number(o.total || 0), 0);
+
+    const monthlyMap = new Map<string, { month: string; revenue: number; orders: number; sortKey: number }>();
+    for (const o of scopedOrders) {
+      if (o.orderStatus === 'Cancelled') continue;
+      const d = o.createdAt?.seconds ? new Date(o.createdAt.seconds * 1000) : new Date();
+      const sortKey = d.getFullYear() * 100 + d.getMonth();
+      const label = d.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+      const prev = monthlyMap.get(label) || { month: label, revenue: 0, orders: 0, sortKey };
+      prev.revenue += Number(o.total || 0);
+      prev.orders += 1;
+      monthlyMap.set(label, prev);
+    }
+    const monthlySales = Array.from(monthlyMap.values())
+      .sort((a, b) => a.sortKey - b.sortKey)
+      .map(({ month, revenue, orders: ordCnt }) => ({
+        month,
+        revenue: Number(revenue.toFixed(2)),
+        orders: ordCnt,
+      }));
+
+    const prodMap = new Map<string, { name: string; sold: number; revenue: number }>();
+    const catMap = new Map<string, { category: string; revenue: number; count: number }>();
+    const productCatLookup = new Map(products.map((p) => [p.id, p.categoryName]));
+
+    for (const so of scopedSellerOrders) {
+      if (so.status === 'Cancelled' || so.status === 'Refunded') continue;
+      for (const item of so.items || []) {
+        const pEntry = prodMap.get(item.productId) || { name: item.name, sold: 0, revenue: 0 };
+        pEntry.sold += Number(item.quantity || 0);
+        pEntry.revenue += Number(item.lineTotal || 0);
+        prodMap.set(item.productId, pEntry);
+
+        const catName = productCatLookup.get(item.productId) || 'General';
+        const cEntry = catMap.get(catName) || { category: catName, revenue: 0, count: 0 };
+        cEntry.count += Number(item.quantity || 0);
+        cEntry.revenue += Number(item.lineTotal || 0);
+        catMap.set(catName, cEntry);
+      }
+    }
+
+    return {
+      dateRangeLabel: rangeLabel,
+      totalCustomers: users.filter((u) => u.role === 'customer').length,
+      totalFarmers: users.filter((u) => u.role === 'farmer').length || farmers.length,
+      totalProducts: products.filter((p) => p.status !== 'archived').length,
+      totalOrders: scopedOrders.length,
+      completedOrders,
+      cancelledOrders,
+      totalRevenue: Number(totalRevenue.toFixed(2)),
+      monthlySales,
+      bestSellers: Array.from(prodMap.values())
+        .sort((a, b) => b.sold - a.sold)
+        .slice(0, 10),
+      categorySales: Array.from(catMap.values()).sort((a, b) => b.revenue - a.revenue),
+    };
+  }, [orders, sellerOrders, products, users, farmers, reportRange]);
 
   if (!firebaseUser || !isAdmin) {
     return (
@@ -293,14 +441,15 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
 
   const navItems = [
     { id: 'overview', label: 'Analytics Overview', Icon: LayoutDashboard },
+    { id: 'reports', label: 'View Reports', Icon: FileText },
     { id: 'farmers', label: `Farmers (${metrics.pendingFarmers} pending)`, Icon: Sprout },
     { id: 'orders', label: `Orders & Refunds (${orders.length})`, Icon: ShoppingBag },
     { id: 'delivery', label: `Delivery Partners (${partners.length})`, Icon: Truck },
-    { id: 'products', label: `Products (${products.length})`, Icon: Boxes },
+    { id: 'products', label: `Manage Products (${products.length})`, Icon: Boxes },
     { id: 'categories', label: `Categories (${categories.length})`, Icon: BarChart3 },
     { id: 'finance', label: 'Commissions & Payouts', Icon: IndianRupee },
     { id: 'coupons', label: 'Coupons', Icon: Tag },
-    { id: 'users', label: `Users (${users.length})`, Icon: Users },
+    { id: 'users', label: `Manage Users (${users.length})`, Icon: Users },
     { id: 'support', label: `Support (${tickets.length})`, Icon: LifeBuoy },
     { id: 'settings', label: 'Settings & Setup', Icon: Settings },
     { id: 'audit', label: 'Audit Logs', Icon: FileText },
@@ -378,7 +527,16 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
                   </div>
 
                   <div className="bg-white border border-border-hairline rounded-2xl p-6 space-y-4">
-                    <h2 className="font-display text-base font-bold">Seller Order Status Distribution</h2>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h2 className="font-display text-base font-bold">Seller Order Status Distribution</h2>
+                      <button
+                        type="button"
+                        onClick={() => setTab('reports')}
+                        className="text-xs font-semibold text-forest-900 hover:underline cursor-pointer"
+                      >
+                        Open Full Business Reports →
+                      </button>
+                    </div>
                     {statusChartData.length === 0 ? (
                       <p className="text-sm text-charcoal-500">Order fulfillment charts appear once customer orders are placed.</p>
                     ) : (
@@ -396,6 +554,162 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
                     )}
                   </div>
                 </>
+              )}
+
+              {tab === 'reports' && (
+                <div className="space-y-6">
+                  <div className="bg-white border border-border-hairline rounded-2xl p-6 flex flex-wrap items-center justify-between gap-4">
+                    <div>
+                      <h2 className="font-display text-xl font-bold text-forest-900">
+                        Business Reports & Analytics
+                      </h2>
+                      <p className="text-xs text-charcoal-500 mt-0.5">
+                        Real-time metrics calculated directly from live Firestore records ({reportPayload.dateRangeLabel}).
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        value={reportRange}
+                        onChange={(e) =>
+                          setReportRange(e.target.value as 'all' | '7d' | '30d' | '90d' | 'year')
+                        }
+                        aria-label="Report date range"
+                        className="px-3 py-2 rounded-xl border border-border-hairline bg-white text-xs font-semibold cursor-pointer"
+                      >
+                        <option value="all">All Time</option>
+                        <option value="7d">Last 7 Days</option>
+                        <option value="30d">Last 30 Days</option>
+                        <option value="90d">Last 90 Days</option>
+                        <option value="year">This Year</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          exportAdminReportCsv(reportPayload);
+                          pushToast('CSV report exported.', 'success');
+                        }}
+                        className="btn-press inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-border-hairline bg-white hover:bg-fresh-50 text-xs font-semibold text-forest-900 cursor-pointer"
+                      >
+                        <FileSpreadsheet className="w-3.5 h-3.5 text-fresh-600" />
+                        Export CSV
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          exportAdminReportPdf(reportPayload);
+                          pushToast('PDF report downloaded.', 'success');
+                        }}
+                        className="btn-press inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-forest-900 hover:bg-forest-800 text-white text-xs font-semibold cursor-pointer"
+                      >
+                        <FileDown className="w-3.5 h-3.5" />
+                        Export PDF
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                    {[
+                      { label: 'Registered Customers', value: reportPayload.totalCustomers },
+                      { label: 'Registered Farmers', value: reportPayload.totalFarmers },
+                      { label: 'Active Catalog Products', value: reportPayload.totalProducts },
+                      { label: 'Total Orders', value: reportPayload.totalOrders },
+                      { label: 'Completed Orders', value: reportPayload.completedOrders },
+                      { label: 'Cancelled Orders', value: reportPayload.cancelledOrders },
+                      { label: 'Total Sales Revenue', value: `₹${reportPayload.totalRevenue.toFixed(2)}` },
+                    ].map((kpi) => (
+                      <div key={kpi.label} className="bg-white border border-border-hairline rounded-xl p-4">
+                        <p className="text-xs text-charcoal-500">{kpi.label}</p>
+                        <p className="font-display text-2xl font-bold text-forest-900 mt-1 tabular-nums">
+                          {kpi.value}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+                    <div className="bg-white border border-border-hairline rounded-2xl p-6 space-y-4">
+                      <h3 className="font-display text-base font-bold text-forest-900">
+                        Monthly Sales Revenue
+                      </h3>
+                      {reportPayload.monthlySales.length === 0 ? (
+                        <p className="text-xs text-charcoal-500 py-8 text-center">
+                          No completed or confirmed orders in this date range yet.
+                        </p>
+                      ) : (
+                        <div className="h-64 w-full">
+                          <ResponsiveContainer width="100%" height="100%">
+                            <BarChart data={reportPayload.monthlySales}>
+                              <CartesianGrid strokeDasharray="3 3" stroke="#dce5d8" />
+                              <XAxis dataKey="month" tick={{ fontSize: 11, fill: '#26352B' }} />
+                              <YAxis tick={{ fontSize: 11, fill: '#26352B' }} />
+                              <Tooltip />
+                              <Bar dataKey="revenue" name="Revenue (₹)" fill="#174D32" radius={[6, 6, 0, 0]} />
+                            </BarChart>
+                          </ResponsiveContainer>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="bg-white border border-border-hairline rounded-2xl p-6 space-y-4">
+                      <h3 className="font-display text-base font-bold text-forest-900">
+                        Category-Wise Sales
+                      </h3>
+                      {reportPayload.categorySales.length === 0 ? (
+                        <p className="text-xs text-charcoal-500 py-8 text-center">
+                          No category sales recorded in this date range yet.
+                        </p>
+                      ) : (
+                        <div className="h-64 w-full">
+                          <ResponsiveContainer width="100%" height="100%">
+                            <BarChart data={reportPayload.categorySales}>
+                              <CartesianGrid strokeDasharray="3 3" stroke="#dce5d8" />
+                              <XAxis dataKey="category" tick={{ fontSize: 10, fill: '#26352B' }} />
+                              <YAxis tick={{ fontSize: 11, fill: '#26352B' }} />
+                              <Tooltip />
+                              <Bar dataKey="revenue" name="Sales (₹)" fill="#78A85A" radius={[6, 6, 0, 0]} />
+                            </BarChart>
+                          </ResponsiveContainer>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="bg-white border border-border-hairline rounded-2xl p-6 space-y-4">
+                    <h3 className="font-display text-base font-bold text-forest-900">
+                      Best-Selling Products
+                    </h3>
+                    {reportPayload.bestSellers.length === 0 ? (
+                      <p className="text-xs text-charcoal-500">
+                        No product sales recorded in this date range yet.
+                      </p>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs text-left">
+                          <thead className="text-charcoal-500 border-b border-border-hairline">
+                            <tr>
+                              <th className="py-2 pr-4">Product</th>
+                              <th className="py-2 pr-4">Units Sold</th>
+                              <th className="py-2 text-right">Revenue</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-border-hairline tabular-nums">
+                            {reportPayload.bestSellers.map((p) => (
+                              <tr key={p.name}>
+                                <td className="py-2.5 pr-4 font-semibold text-charcoal-900">
+                                  {p.name}
+                                </td>
+                                <td className="py-2.5 pr-4">{p.sold}</td>
+                                <td className="py-2.5 text-right font-semibold text-forest-900">
+                                  ₹{p.revenue.toFixed(2)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                </div>
               )}
 
               {tab === 'farmers' && (
@@ -614,29 +928,91 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
 
               {tab === 'products' && (
                 <div className="bg-white border border-border-hairline rounded-2xl p-6 space-y-4">
-                  <h2 className="font-display text-xl font-bold">Manage Marketplace Products</h2>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <h2 className="font-display text-xl font-bold">Manage Marketplace Products</h2>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="relative">
+                        <Search className="w-3.5 h-3.5 text-charcoal-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="search"
+                          value={productSearch}
+                          onChange={(e) => setProductSearch(e.target.value)}
+                          placeholder="Search name, farm, category..."
+                          className="pl-8 pr-3 py-1.5 rounded-lg border border-border-hairline text-xs"
+                        />
+                      </div>
+                      <select
+                        value={productStatusFilter}
+                        onChange={(e) => setProductStatusFilter(e.target.value)}
+                        className="px-3 py-1.5 rounded-lg border border-border-hairline bg-white text-xs cursor-pointer"
+                      >
+                        <option value="all">All Statuses</option>
+                        <option value="active">Active</option>
+                        <option value="draft">Draft</option>
+                        <option value="inactive">Inactive</option>
+                        <option value="archived">Archived</option>
+                      </select>
+                    </div>
+                  </div>
                   <div className="overflow-x-auto">
-                    <table className="w-full text-xs text-left">
+                    <table className="w-full text-xs text-left min-w-[680px]">
                       <thead className="text-charcoal-500 border-b border-border-hairline">
                         <tr>
-                          <th className="py-2 pr-4">Name</th>
-                          <th className="py-2 pr-4">Store</th>
+                          <th className="py-2 pr-4">Product</th>
+                          <th className="py-2 pr-4">Category</th>
+                          <th className="py-2 pr-4">Farmer / Store</th>
                           <th className="py-2 pr-4">Price</th>
                           <th className="py-2 pr-4">Stock</th>
                           <th className="py-2 pr-4">Status</th>
-                          <th className="py-2 text-right">Remove</th>
+                          <th className="py-2 text-right">Actions</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-border-hairline">
-                        {products.map((p) => (
+                        {filteredAdminProducts.map((p) => (
                           <tr key={p.id}>
                             <td className="py-2.5 pr-4 font-semibold">{p.name}</td>
+                            <td className="py-2.5 pr-4">{p.categoryName}</td>
                             <td className="py-2.5 pr-4">{p.storeName}</td>
                             <td className="py-2.5 pr-4 tabular-nums">₹{p.price}/{p.unit}</td>
                             <td className="py-2.5 pr-4 tabular-nums">{p.stock}</td>
                             <td className="py-2.5 pr-4 capitalize">{p.status}</td>
-                            <td className="py-2.5 text-right">
-                              <button type="button" onClick={() => void deleteProduct(p.id).then(() => Promise.all([loadAll(), refreshCatalog()]))} className="text-red-700 hover:underline cursor-pointer">Delete</button>
+                            <td className="py-2.5 text-right whitespace-nowrap space-x-2">
+                              {p.status !== 'active' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void updateProduct(p.id, { status: 'active' }).then(() =>
+                                      Promise.all([loadAll(), refreshCatalog()])
+                                    )
+                                  }
+                                  className="text-fresh-600 font-semibold hover:underline cursor-pointer"
+                                >
+                                  Publish
+                                </button>
+                              )}
+                              {p.status !== 'archived' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void archiveProduct(p.id).then(() => {
+                                      pushToast(`Archived "${p.name}".`, 'info');
+                                      return Promise.all([loadAll(), refreshCatalog()]);
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 text-amber-700 hover:underline cursor-pointer"
+                                >
+                                  <Archive className="w-3 h-3" />
+                                  Archive
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setPendingProductDelete(p)}
+                                className="inline-flex items-center gap-1 text-red-700 hover:underline cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                Delete
+                              </button>
                             </td>
                           </tr>
                         ))}
@@ -768,42 +1144,75 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
 
               {tab === 'users' && (
                 <div className="bg-white border border-border-hairline rounded-2xl p-6 space-y-4">
-                  <div>
-                    <h2 className="font-display text-xl font-bold">User Accounts</h2>
-                    <p className="text-xs text-charcoal-500 mt-1">
-                      Only an explicit administrator action suspends an account. Pending farmer verification is managed separately under Farmers &amp; Sellers.
-                    </p>
+                  <div className="flex flex-wrap items-start justify-between gap-4">
+                    <div>
+                      <h2 className="font-display text-xl font-bold">Manage Users</h2>
+                      <p className="text-xs text-charcoal-500 mt-1">
+                        Search accounts, filter by role, and block or unblock access. Admin and self accounts are protected from accidental suspension.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="relative">
+                        <Search className="w-3.5 h-3.5 text-charcoal-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="search"
+                          value={userSearch}
+                          onChange={(e) => setUserSearch(e.target.value)}
+                          placeholder="Search name, email, phone..."
+                          className="pl-8 pr-3 py-1.5 rounded-lg border border-border-hairline text-xs"
+                        />
+                      </div>
+                      <select
+                        value={userRoleFilter}
+                        onChange={(e) => setUserRoleFilter(e.target.value)}
+                        className="px-3 py-1.5 rounded-lg border border-border-hairline bg-white text-xs cursor-pointer"
+                      >
+                        <option value="all">All Roles</option>
+                        <option value="customer">Customer</option>
+                        <option value="farmer">Farmer</option>
+                        <option value="delivery">Delivery Partner</option>
+                        <option value="admin">Admin</option>
+                      </select>
+                    </div>
                   </div>
                   <div className="overflow-x-auto">
-                    <table className="w-full text-xs text-left">
+                    <table className="w-full text-xs text-left min-w-[660px]">
                       <thead className="text-charcoal-500 border-b border-border-hairline">
                         <tr>
                           <th className="py-2 pr-4">Name</th>
                           <th className="py-2 pr-4">Email</th>
                           <th className="py-2 pr-4">Role</th>
+                          <th className="py-2 pr-4">Joined</th>
                           <th className="py-2 pr-4">Account Status</th>
-                          <th className="py-2">Action</th>
+                          <th className="py-2 text-right">Action</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-border-hairline">
-                        {users.map((u) => {
+                        {filteredUsers.map((u) => {
                           const isSuspended = u.status === 'suspended';
-                          const isAdminUser = u.role === 'admin';
+                          const isAdminUser = u.role === 'admin' || u.uid === firebaseUser.uid;
                           return (
                             <tr key={u.uid}>
                               <td className="py-2.5 pr-4 font-semibold">{u.fullName}</td>
                               <td className="py-2.5 pr-4">{u.email}</td>
                               <td className="py-2.5 pr-4 capitalize">{u.role}</td>
+                              <td className="py-2.5 pr-4 text-charcoal-500 tabular-nums">
+                                {u.createdAt?.seconds
+                                  ? new Date(u.createdAt.seconds * 1000).toLocaleDateString('en-IN')
+                                  : '—'}
+                              </td>
                               <td className="py-2.5 pr-4">
-                                <span className={`inline-block px-2 py-0.5 rounded-md border font-semibold ${
-                                  isSuspended
-                                    ? 'bg-red-50 border-red-200 text-red-800'
-                                    : 'bg-fresh-50 border-fresh-600/30 text-forest-900'
-                                }`}>
-                                  {isSuspended ? 'Suspended' : 'Active'}
+                                <span
+                                  className={`inline-block px-2 py-0.5 rounded-md border font-semibold ${
+                                    isSuspended
+                                      ? 'bg-red-50 border-red-200 text-red-800'
+                                      : 'bg-fresh-50 border-fresh-600/30 text-forest-900'
+                                  }`}
+                                >
+                                  {isSuspended ? 'Blocked / Suspended' : 'Active'}
                                 </span>
                               </td>
-                              <td className="py-2.5">
+                              <td className="py-2.5 text-right">
                                 {isAdminUser ? (
                                   <span className="text-charcoal-500">Protected</span>
                                 ) : (
@@ -821,7 +1230,7 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
                                         : 'border border-red-200 bg-white text-red-700 hover:bg-red-50'
                                     }`}
                                   >
-                                    {isSuspended ? 'Reactivate' : 'Suspend'}
+                                    {isSuspended ? 'Unblock User' : 'Block User'}
                                   </button>
                                 )}
                               </td>
@@ -842,24 +1251,66 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
                   ) : (
                     tickets.map((t) => (
                       <div key={t.id} className="p-4 rounded-xl bg-canvas-50 space-y-2 text-sm">
-                        <div className="flex justify-between">
-                          <span className="font-bold">{t.subject} <span className="font-normal text-xs text-charcoal-500">· {t.userName}</span></span>
-                          <span className="text-xs font-semibold capitalize text-fresh-600">{t.status}</span>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            {t.ticketCode && (
+                              <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-white border border-border-hairline text-forest-900">
+                                {t.ticketCode}
+                              </span>
+                            )}
+                            <span className="font-bold">
+                              {t.subject}{' '}
+                              <span className="font-normal text-xs text-charcoal-500">
+                                · {t.userName}
+                                {t.category ? ` · ${t.category}` : ''}
+                                {t.orderId ? ` · Order ${t.orderId}` : ''}
+                              </span>
+                            </span>
+                          </div>
+                          <span className="text-xs font-semibold capitalize text-fresh-600">
+                            {t.status.replace('_', ' ')}
+                          </span>
                         </div>
                         <p className="text-xs text-charcoal-700">{t.message}</p>
-                        <div className="flex gap-2">
+                        <div className="flex flex-wrap gap-2">
                           <input
                             placeholder="Write reply..."
                             value={ticketReplies[t.id] ?? t.adminReply ?? ''}
-                            onChange={(e) => setTicketReplies((prev) => ({ ...prev, [t.id]: e.target.value }))}
-                            className="flex-1 px-3 py-1.5 rounded-lg border border-border-hairline bg-white text-xs"
+                            onChange={(e) =>
+                              setTicketReplies((prev) => ({ ...prev, [t.id]: e.target.value }))
+                            }
+                            className="flex-1 min-w-[200px] px-3 py-1.5 rounded-lg border border-border-hairline bg-white text-xs"
                           />
+                          <select
+                            value={ticketStatuses[t.id] ?? t.status}
+                            onChange={(e) =>
+                              setTicketStatuses((prev) => ({
+                                ...prev,
+                                [t.id]: e.target.value as SupportTicket['status'],
+                              }))
+                            }
+                            className="px-2.5 py-1.5 rounded-lg border border-border-hairline bg-white text-xs"
+                          >
+                            <option value="open">Open</option>
+                            <option value="in_progress">In Progress</option>
+                            <option value="resolved">Resolved</option>
+                            <option value="closed">Closed</option>
+                          </select>
                           <button
                             type="button"
-                            onClick={() => void adminReplyTicket(t.id, 'resolved', ticketReplies[t.id] || '').then(loadAll)}
+                            onClick={() =>
+                              void adminReplyTicket(
+                                t.id,
+                                ticketStatuses[t.id] ?? 'resolved',
+                                ticketReplies[t.id] ?? t.adminReply ?? ''
+                              ).then(() => {
+                                pushToast('Ticket updated.', 'success');
+                                return loadAll();
+                              })
+                            }
                             className="px-3 py-1.5 rounded-lg bg-forest-900 text-white text-xs font-semibold cursor-pointer"
                           >
-                            Resolve
+                            Save Update
                           </button>
                         </div>
                       </div>
@@ -933,96 +1384,116 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
         </section>
       </div>
 
-      {pendingUserAction && (
-        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
-          <div className="bg-white border border-border-hairline rounded-2xl p-6 max-w-md w-full space-y-4 shadow-xl">
-            <h3 className="font-display text-lg font-bold text-charcoal-900">
-              {pendingUserAction.nextStatus === 'suspended' ? 'Confirm Account Suspension' : 'Confirm Account Reactivation'}
-            </h3>
-            <p className="text-sm text-charcoal-600 leading-relaxed">
-              {pendingUserAction.nextStatus === 'suspended'
-                ? `Suspend ${pendingUserAction.user.fullName} (${pendingUserAction.user.email})? They will be blocked from signing in until reactivated by an administrator.`
-                : `Reactivate ${pendingUserAction.user.fullName} (${pendingUserAction.user.email})? They will regain account sign-in access.`}
-            </p>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                disabled={actionBusy}
-                onClick={() => setPendingUserAction(null)}
-                className="px-4 py-2 rounded-lg border border-border-hairline text-xs font-semibold text-charcoal-700 cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={actionBusy}
-                onClick={() => {
-                  const target = pendingUserAction;
-                  setActionBusy(true);
-                  void adminUpdateUserRoleOrStatus(target.user, { status: target.nextStatus })
-                    .then(() => loadAll())
-                    .then(() => {
-                      pushToast(
-                        target.nextStatus === 'suspended'
-                          ? `${target.user.fullName} suspended.`
-                          : `${target.user.fullName} reactivated.`,
-                        'success'
-                      );
-                      setPendingUserAction(null);
-                    })
-                    .finally(() => setActionBusy(false));
-                }}
-                className={`px-4 py-2 rounded-lg text-xs font-semibold text-white cursor-pointer disabled:opacity-50 ${
-                  pendingUserAction.nextStatus === 'suspended' ? 'bg-red-700' : 'bg-fresh-600'
-                }`}
-              >
-                {pendingUserAction.nextStatus === 'suspended' ? 'Suspend Account' : 'Reactivate Account'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ConfirmDialog
+        open={Boolean(pendingUserAction)}
+        title={
+          pendingUserAction?.nextStatus === 'suspended'
+            ? 'Confirm Block / Suspend User'
+            : 'Confirm Unblock / Reactivate User'
+        }
+        description={
+          pendingUserAction
+            ? pendingUserAction.nextStatus === 'suspended'
+              ? `Block ${pendingUserAction.user.fullName} (${pendingUserAction.user.email})? They will be prevented from accessing protected marketplace actions until unblocked.`
+              : `Unblock ${pendingUserAction.user.fullName} (${pendingUserAction.user.email}) and restore full access?`
+            : ''
+        }
+        confirmLabel={pendingUserAction?.nextStatus === 'suspended' ? 'Block User' : 'Unblock User'}
+        cancelLabel="Cancel"
+        destructive={pendingUserAction?.nextStatus === 'suspended'}
+        busy={actionBusy}
+        onCancel={() => setPendingUserAction(null)}
+        onConfirm={() => {
+          if (!pendingUserAction) return;
+          const target = pendingUserAction;
+          setActionBusy(true);
+          void (async () => {
+            try {
+              const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+              if (idToken) {
+                await fetch('/api/admin/users/block', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${idToken}`,
+                  },
+                  body: JSON.stringify({
+                    targetUid: target.user.uid,
+                    blocked: target.nextStatus === 'suspended',
+                  }),
+                }).catch(() => {});
+              }
+              await adminUpdateUserRoleOrStatus(target.user, { status: target.nextStatus });
+              await loadAll();
+              pushToast(
+                target.nextStatus === 'suspended'
+                  ? `${target.user.fullName} blocked.`
+                  : `${target.user.fullName} unblocked.`,
+                'success'
+              );
+              setPendingUserAction(null);
+            } catch (err) {
+              pushToast(err instanceof Error ? err.message : 'Status change failed.', 'error');
+            } finally {
+              setActionBusy(false);
+            }
+          })();
+        }}
+      />
 
-      {pendingFarmerSuspend && (
-        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
-          <div className="bg-white border border-border-hairline rounded-2xl p-6 max-w-md w-full space-y-4 shadow-xl">
-            <h3 className="font-display text-lg font-bold text-charcoal-900">
-              Confirm Farmer Suspension
-            </h3>
-            <p className="text-sm text-charcoal-600 leading-relaxed">
-              Suspend farm store <strong>{pendingFarmerSuspend.farmName}</strong> ({pendingFarmerSuspend.fullName})? The farmer will see an Account Suspended screen until an administrator reactivates or approves their store.
-            </p>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                disabled={actionBusy}
-                onClick={() => setPendingFarmerSuspend(null)}
-                className="px-4 py-2 rounded-lg border border-border-hairline text-xs font-semibold text-charcoal-700 cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={actionBusy}
-                onClick={() => {
-                  const target = pendingFarmerSuspend;
-                  setActionBusy(true);
-                  void adminSetFarmerVerification(target, 'suspended', 'Suspended by Admin')
-                    .then(() => Promise.all([loadAll(), refreshCatalog()]))
-                    .then(() => {
-                      pushToast(`${target.farmName} suspended.`, 'success');
-                      setPendingFarmerSuspend(null);
-                    })
-                    .finally(() => setActionBusy(false));
-                }}
-                className="px-4 py-2 rounded-lg bg-red-700 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
-              >
-                Suspend Farmer
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ConfirmDialog
+        open={Boolean(pendingFarmerSuspend)}
+        title="Confirm Farmer Suspension"
+        description={
+          pendingFarmerSuspend
+            ? `Suspend farm store "${pendingFarmerSuspend.farmName}" (${pendingFarmerSuspend.fullName})? The farmer will see an Account Suspended screen until reactivated.`
+            : ''
+        }
+        confirmLabel="Suspend Farmer"
+        cancelLabel="Cancel"
+        destructive
+        busy={actionBusy}
+        onCancel={() => setPendingFarmerSuspend(null)}
+        onConfirm={() => {
+          if (!pendingFarmerSuspend) return;
+          const target = pendingFarmerSuspend;
+          setActionBusy(true);
+          void adminSetFarmerVerification(target, 'suspended', 'Suspended by Admin')
+            .then(() => Promise.all([loadAll(), refreshCatalog()]))
+            .then(() => {
+              pushToast(`${target.farmName} suspended.`, 'success');
+              setPendingFarmerSuspend(null);
+            })
+            .finally(() => setActionBusy(false));
+        }}
+      />
+
+      <ConfirmDialog
+        open={Boolean(pendingProductDelete)}
+        title="Permanently Delete Product?"
+        description={
+          pendingProductDelete
+            ? `Delete "${pendingProductDelete.name}" permanently from Firestore? Tip: use Archive instead if you want to preserve catalog references cleanly.`
+            : ''
+        }
+        confirmLabel="Delete Permanently"
+        cancelLabel="Cancel"
+        destructive
+        busy={actionBusy}
+        onCancel={() => setPendingProductDelete(null)}
+        onConfirm={() => {
+          if (!pendingProductDelete) return;
+          const target = pendingProductDelete;
+          setActionBusy(true);
+          void deleteProduct(target.id)
+            .then(() => Promise.all([loadAll(), refreshCatalog()]))
+            .then(() => {
+              pushToast(`Deleted "${target.name}".`, 'info');
+              setPendingProductDelete(null);
+            })
+            .finally(() => setActionBusy(false));
+        }}
+      />
     </main>
   );
 }

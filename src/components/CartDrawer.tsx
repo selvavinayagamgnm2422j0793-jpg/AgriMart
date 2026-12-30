@@ -173,29 +173,52 @@ export function CartDrawer({ onCheckout, onBrowse }: CartDrawerProps) {
           )}
         </div>
 
-        {cart.length > 0 && (
-          <div className="p-5 border-t border-border-hairline bg-white space-y-3">
-            <div className="flex items-center justify-between text-sm">
-              <span className="text-charcoal-500">Subtotal ({cartCount} items)</span>
-              <span className="font-display text-lg font-bold text-charcoal-900 tabular-nums">
-                ₹{cartSubtotal.toFixed(2)}
-              </span>
+        {cart.length > 0 && (() => {
+          const deliveryCharge =
+            cartSubtotal >= settings.freeShippingThreshold ? 0 : settings.defaultShippingFee;
+          const taxAmount = Number(((cartSubtotal * settings.taxRatePercent) / 100).toFixed(2));
+          const grandTotal = Number((cartSubtotal + deliveryCharge + taxAmount).toFixed(2));
+          return (
+            <div className="p-5 border-t border-border-hairline bg-white space-y-3">
+              <dl className="space-y-1.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <dt className="text-charcoal-500">Subtotal ({cartCount} items)</dt>
+                  <dd className="tabular-nums font-semibold text-charcoal-900">
+                    ₹{cartSubtotal.toFixed(2)}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between">
+                  <dt className="text-charcoal-500">Delivery Charges</dt>
+                  <dd className="tabular-nums font-semibold text-fresh-600">
+                    {deliveryCharge === 0 ? 'Free' : `₹${deliveryCharge.toFixed(2)}`}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between">
+                  <dt className="text-charcoal-500">GST ({settings.taxRatePercent}%)</dt>
+                  <dd className="tabular-nums font-medium text-charcoal-700">
+                    ₹{taxAmount.toFixed(2)}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between pt-2 border-t border-border-hairline text-sm">
+                  <dt className="font-bold text-charcoal-900">Total Amount</dt>
+                  <dd className="font-display text-lg font-bold text-forest-900 tabular-nums">
+                    ₹{grandTotal.toFixed(2)}
+                  </dd>
+                </div>
+              </dl>
+              <button
+                type="button"
+                onClick={() => {
+                  setCartDrawerOpen(false);
+                  onCheckout();
+                }}
+                className="btn-press w-full py-3 rounded-xl bg-harvest-500 hover:bg-harvest-600 text-white text-sm font-semibold transition-colors cursor-pointer"
+              >
+                Proceed to Checkout
+              </button>
             </div>
-            <p className="text-xs text-charcoal-500">
-              Shipping, GST ({settings.taxRatePercent}%), and coupons calculated at checkout.
-            </p>
-            <button
-              type="button"
-              onClick={() => {
-                setCartDrawerOpen(false);
-                onCheckout();
-              }}
-              className="w-full py-3 rounded-lg bg-harvest-500 hover:bg-harvest-600 text-white text-sm font-semibold transition-colors cursor-pointer"
-            >
-              Proceed to Checkout
-            </button>
-          </div>
-        )}
+          );
+        })()}
       </div>
     </div>
   );

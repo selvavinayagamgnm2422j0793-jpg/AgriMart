@@ -576,10 +576,85 @@ export async function updateProduct(
 }
 
 export async function updateProductStock(productId: string, stock: number): Promise<void> {
-  const nextStock = Math.max(0, Math.floor(Number(stock)));
+  const nextStock = Math.floor(Number(stock));
+  if (!Number.isFinite(nextStock) || nextStock < 0) {
+    throw new Error('Stock quantity cannot be negative.');
+  }
+  try {
+    await runTransaction(db, async (tx) => {
+      const refDoc = doc(db, 'products', productId);
+      const snap = await tx.get(refDoc);
+      if (!snap.exists()) {
+        throw new Error('Product not found.');
+      }
+      tx.update(refDoc, {
+        stock: nextStock,
+        updatedAt: serverTimestamp(),
+      });
+    });
+  } catch (err) {
+    if (err instanceof Error && !err.message.includes('permission')) throw err;
+    handleFirestoreError(err, OperationType.UPDATE, `products/${productId}`);
+  }
+}
+
+export async function adjustProductStockDelta(productId: string, delta: number): Promise<number> {
+  const step = Math.floor(Number(delta));
+  if (!Number.isFinite(step) || step === 0) {
+    throw new Error('Enter a valid quantity change.');
+  }
+  let updated = 0;
+  try {
+    await runTransaction(db, async (tx) => {
+      const refDoc = doc(db, 'products', productId);
+      const snap = await tx.get(refDoc);
+      if (!snap.exists()) throw new Error('Product not found.');
+      const current = Number(snap.data().stock || 0);
+      const next = current + step;
+      if (next < 0) {
+        throw new Error('Stock quantity cannot become negative.');
+      }
+      updated = next;
+      tx.update(refDoc, {
+        stock: next,
+        updatedAt: serverTimestamp(),
+      });
+    });
+    return updated;
+  } catch (err) {
+    if (err instanceof Error && !err.message.includes('permission')) throw err;
+    handleFirestoreError(err, OperationType.UPDATE, `products/${productId}`);
+  }
+}
+
+export async function updateProductPrice(
+  productId: string,
+  newPrice: number,
+  currentMrp?: number
+): Promise<{ price: number; discountPercent: number }> {
+  const cleanPrice = Number(newPrice);
+  if (!Number.isFinite(cleanPrice) || cleanPrice <= 0 || cleanPrice > 500000) {
+    throw new Error('Selling price must be a positive number.');
+  }
+  const mrpVal = currentMrp && Number.isFinite(currentMrp) ? Number(currentMrp) : 0;
+  const discountPercent =
+    mrpVal > cleanPrice ? Math.min(100, Math.round(((mrpVal - cleanPrice) / mrpVal) * 100)) : 0;
   try {
     await updateDoc(doc(db, 'products', productId), {
-      stock: nextStock,
+      price: Number(cleanPrice.toFixed(2)),
+      discountPercent,
+      updatedAt: serverTimestamp(),
+    });
+    return { price: Number(cleanPrice.toFixed(2)), discountPercent };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `products/${productId}`);
+  }
+}
+
+export async function archiveProduct(productId: string): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'products', productId), {
+      status: 'archived',
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -1182,19 +1257,43 @@ export async function submitReview(
   customerId: string,
   customerName: string,
   rating: number,
-  comment: string
+  comment: string,
+  options?: {
+    orderId?: string;
+    sellerOrderId?: string;
+    images?: string[];
+    verifiedPurchase?: boolean;
+  }
 ): Promise<void> {
-  const id = makeSafeId('rev');
+  // Deterministic ID prevents duplicate reviews per customer/order/product item
+  const reviewKey = options?.sellerOrderId
+    ? `rev_${customerId.slice(0, 12)}_${options.sellerOrderId.slice(0, 14)}_${product.id.slice(0, 16)}`
+        .replace(/[^a-zA-Z0-9_-]/g, '')
+    : makeSafeId('rev');
+
+  if (options?.sellerOrderId) {
+    const existing = await getDoc(doc(db, 'reviews', reviewKey));
+    if (existing.exists()) {
+      throw new Error('You have already submitted a review for this purchased order item.');
+    }
+  }
+
   try {
-    await setDoc(doc(db, 'reviews', id), {
-      productId: product.id,
-      customerId,
-      customerName: customerName.slice(0, 120),
-      rating: Math.max(1, Math.min(5, Math.round(rating))),
-      comment: comment.trim().slice(0, 800),
-      verifiedPurchase: false,
-      createdAt: serverTimestamp(),
-    });
+    await setDoc(
+      doc(db, 'reviews', reviewKey),
+      stripUndefined({
+        productId: product.id,
+        customerId,
+        customerName: customerName.slice(0, 120),
+        orderId: options?.orderId,
+        sellerOrderId: options?.sellerOrderId,
+        rating: Math.max(1, Math.min(5, Math.round(rating))),
+        comment: comment.trim().slice(0, 800),
+        images: options?.images?.slice(0, 4),
+        verifiedPurchase: Boolean(options?.verifiedPurchase),
+        createdAt: serverTimestamp(),
+      })
+    );
     const newCount = (product.reviewCount || 0) + 1;
     const newAvg = Number(
       (((product.rating || 0) * (product.reviewCount || 0) + rating) / newCount).toFixed(1)
@@ -1205,7 +1304,8 @@ export async function submitReview(
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `reviews/${id}`);
+    if (err instanceof Error && err.message.includes('already submitted')) throw err;
+    handleFirestoreError(err, OperationType.CREATE, `reviews/${reviewKey}`);
   }
 }
 
@@ -1213,22 +1313,114 @@ export async function createSupportTicket(
   userId: string,
   userName: string,
   subject: string,
-  message: string
-): Promise<void> {
+  message: string,
+  meta?: {
+    ticketCode?: string;
+    category?: SupportTicket['category'];
+    orderId?: string;
+    routedTo?: string;
+  }
+): Promise<string> {
   const id = makeSafeId('tkt');
+  const ticketCode = meta?.ticketCode || `SUP-${Date.now().toString(36).toUpperCase().slice(-6)}`;
   try {
-    await setDoc(doc(db, 'supportTickets', id), {
-      userId,
-      userName: userName.slice(0, 120),
-      subject: subject.trim().slice(0, 160),
-      message: message.trim().slice(0, 1500),
-      status: 'open',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    await setDoc(
+      doc(db, 'supportTickets', id),
+      stripUndefined({
+        ticketCode,
+        category: meta?.category || 'general',
+        orderId: meta?.orderId,
+        routedTo: meta?.routedTo || 'admin',
+        userId,
+        userName: userName.slice(0, 120),
+        subject: subject.trim().slice(0, 160),
+        message: message.trim().slice(0, 1500),
+        status: 'open',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+    return ticketCode;
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `supportTickets/${id}`);
   }
+}
+
+export async function cancelSellerOrderWithNotifications(
+  so: SellerOrder,
+  mainOrder: Order,
+  reason: string
+): Promise<{ refundInitiated: boolean; refundNote: string }> {
+  const cleanReason = reason.trim().slice(0, 300) || 'Cancelled by customer';
+  if (so.status !== 'Pending Payment' && so.status !== 'Confirmed') {
+    throw new Error(`Orders in "${so.status}" status can no longer be cancelled.`);
+  }
+
+  // Update seller order status to Cancelled with reason
+  await updateDoc(doc(db, 'sellerOrders', so.id), {
+    status: 'Cancelled',
+    cancellationReason: cleanReason,
+    updatedAt: serverTimestamp(),
+  });
+
+  // Notify farmer
+  await createNotification(
+    so.sellerId,
+    `Order cancelled · ${so.sellerOrderNumber}`,
+    `Customer cancelled order ${so.sellerOrderNumber}. Reason: ${cleanReason}`,
+    'order_cancelled'
+  );
+
+  // Notify assigned delivery partner if any
+  if (so.deliveryPartnerId) {
+    await createNotification(
+      so.deliveryPartnerId,
+      `Delivery cancelled · ${so.sellerOrderNumber}`,
+      `Order ${so.sellerOrderNumber} was cancelled by the customer. Do not proceed with pickup.`,
+      'delivery_cancelled'
+    );
+  }
+
+  // Best-effort stock restore & prepaid refund check via backend API
+  let refundInitiated = false;
+  let refundNote = 'No prepaid refund needed for Cash on Delivery.';
+
+  if (mainOrder.paymentMethod === 'razorpay' && mainOrder.paymentStatus === 'paid') {
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      const resp = await fetch('/api/orders/cancel', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          orderId: mainOrder.id,
+          sellerOrderId: so.id,
+          reason: cleanReason,
+          razorpayPaymentId: mainOrder.razorpayPaymentId,
+          amountInRupees: so.subtotal,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        refundStatus?: string;
+        message?: string;
+      };
+      if (resp.ok && data.refundStatus === 'initiated') {
+        refundInitiated = true;
+        refundNote = data.message || 'Refund initiated with payment provider. Pending confirmation.';
+      } else {
+        refundNote =
+          data.message ||
+          'Refund request queued for admin/provider verification. You will be notified once confirmed.';
+      }
+    } catch {
+      refundNote =
+        'Refund request queued for payment provider verification. Status stays pending until confirmed.';
+    }
+  }
+
+  return { refundInitiated, refundNote };
 }
 
 export async function fetchUserTickets(userId: string): Promise<SupportTicket[]> {

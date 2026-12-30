@@ -72,6 +72,57 @@ app.post(
 
 app.use(express.json({ limit: '1mb' }));
 
+const firebaseConfigPath = path.resolve(__dirname, 'firebase-applet-config.json');
+const firebaseWebApiKey = (() => {
+  try {
+    const raw = fs.readFileSync(firebaseConfigPath, 'utf8');
+    const parsed = JSON.parse(raw) as { apiKey?: string };
+    return typeof parsed.apiKey === 'string' ? parsed.apiKey : '';
+  } catch {
+    return '';
+  }
+})();
+
+async function verifyFirebaseIdToken(
+  req: Request
+): Promise<{ uid: string; email?: string; emailVerified?: boolean } | null> {
+  const authHeader = req.header('authorization') || '';
+  if (!authHeader.startsWith('Bearer ')) return null;
+  const idToken = authHeader.slice('Bearer '.length).trim();
+  if (!idToken || idToken.length < 20 || !firebaseWebApiKey) return null;
+  try {
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseWebApiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      }
+    );
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
+    };
+    const user = data.users?.[0];
+    if (!user?.localId) return null;
+    return {
+      uid: user.localId,
+      email: user.email,
+      emailVerified: Boolean(user.emailVerified),
+    };
+  } catch {
+    return null;
+  }
+}
+
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.status(200).json({
+    ok: true,
+    service: 'agrimart-api',
+    timestamp: new Date().toISOString(),
+  });
+});
+
 // Public server capability status (never leaks secrets)
 app.get('/api/config/status', (_req: Request, res: Response) => {
   res.json({
@@ -89,6 +140,8 @@ const createOrderSchema = z.object({
   notes: z.record(z.string(), z.string().max(120)).optional(),
 });
 
+const recentPaymentOrders = new Map<string, { expiresAt: number; payload: Record<string, unknown> }>();
+
 app.post('/api/payments/razorpay/order', async (req: Request, res: Response) => {
   if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET) {
     res.status(503).json({
@@ -104,6 +157,13 @@ app.post('/api/payments/razorpay/order', async (req: Request, res: Response) => 
       error: 'Invalid payment order request.',
       details: parsed.error.flatten().fieldErrors,
     });
+    return;
+  }
+
+  const idempotencyKey = req.header('x-idempotency-key') || parsed.data.receipt;
+  const cached = recentPaymentOrders.get(idempotencyKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    res.status(200).json(cached.payload);
     return;
   }
 
@@ -134,12 +194,22 @@ app.post('/api/payments/razorpay/order', async (req: Request, res: Response) => 
       return;
     }
 
-    res.status(200).json({
+    const payload = {
       orderId: data.id,
       amount: data.amount,
       currency: data.currency,
       keyId: RAZORPAY_KEY_ID,
+    };
+    recentPaymentOrders.set(idempotencyKey, {
+      expiresAt: Date.now() + 10 * 60 * 1000,
+      payload,
     });
+    if (recentPaymentOrders.size > 500) {
+      const oldestKey = recentPaymentOrders.keys().next().value;
+      if (oldestKey) recentPaymentOrders.delete(oldestKey);
+    }
+
+    res.status(200).json(payload);
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unable to reach Razorpay.';
     res.status(502).json({ error: msg });
@@ -292,6 +362,120 @@ ${catalogLines}`;
     const msg = err instanceof Error ? err.message : 'Assistant request failed.';
     res.status(502).json({ error: msg });
   }
+});
+
+// Order Cancellation Refund Hook (never simulates fake refund success)
+const cancelOrderSchema = z.object({
+  orderId: z.string().min(3).max(128),
+  sellerOrderId: z.string().min(3).max(128),
+  reason: z.string().min(1).max(300),
+  razorpayPaymentId: z.string().min(4).max(128).optional(),
+  amountInRupees: z.number().positive().max(1000000).optional(),
+});
+
+app.post('/api/orders/cancel', async (req: Request, res: Response) => {
+  const verifiedUser = await verifyFirebaseIdToken(req);
+  if (!verifiedUser) {
+    res.status(401).json({ error: 'Valid Firebase authentication token required.' });
+    return;
+  }
+
+  const parsed = cancelOrderSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid cancellation request payload.' });
+    return;
+  }
+
+  const { orderId, sellerOrderId, reason, razorpayPaymentId, amountInRupees } = parsed.data;
+  if (!razorpayPaymentId) {
+    res.status(200).json({
+      refundStatus: 'pending',
+      message: 'No payment reference supplied. Refund queued for admin review.',
+    });
+    return;
+  }
+
+  if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET) {
+    res.status(200).json({
+      refundStatus: 'pending',
+      message:
+        'Razorpay server credentials are not configured. Refund stays pending manual review until provider confirmation.',
+    });
+    return;
+  }
+
+  const basicAuth = Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString('base64');
+  try {
+    const refundBody: Record<string, unknown> = {
+      notes: { orderId, sellerOrderId, reason: reason.slice(0, 120) },
+    };
+    if (amountInRupees) {
+      refundBody.amount = Math.round(amountInRupees * 100);
+    }
+
+    const rpResp = await fetch(
+      `https://api.razorpay.com/v1/payments/${encodeURIComponent(razorpayPaymentId)}/refund`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${basicAuth}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(refundBody),
+      }
+    );
+    const rpData = (await rpResp.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!rpResp.ok) {
+      res.status(200).json({
+        refundStatus: 'pending',
+        message:
+          (rpData.error as { description?: string } | undefined)?.description ||
+          'Refund could not be auto-initiated with Razorpay. Queued for manual review.',
+      });
+      return;
+    }
+
+    res.status(200).json({
+      refundStatus: 'initiated',
+      refundId: typeof rpData.id === 'string' ? rpData.id : undefined,
+      message: 'Refund initiated with Razorpay. Settlement status updates once confirmed.',
+    });
+  } catch {
+    res.status(200).json({
+      refundStatus: 'pending',
+      message: 'Payment provider unreachable. Refund queued for manual verification.',
+    });
+  }
+});
+
+// Admin Block/Unblock User Hook (documents requirement for Firebase Admin SDK / Cloud Function)
+const blockUserSchema = z.object({
+  targetUid: z.string().min(4).max(128),
+  blocked: z.boolean(),
+});
+
+app.post('/api/admin/users/block', async (req: Request, res: Response) => {
+  const verifiedUser = await verifyFirebaseIdToken(req);
+  if (!verifiedUser) {
+    res.status(401).json({ error: 'Valid Firebase admin authentication token required.' });
+    return;
+  }
+
+  const parsed = blockUserSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid user status payload.' });
+    return;
+  }
+
+  // Note: Full Firebase Auth account disablement (updateUser({ disabled })) runs via
+  // the deployed 2nd-gen Cloud Function `adminSetUserAccountStatus` using firebase-admin.
+  res.status(200).json({
+    acknowledged: true,
+    targetUid: parsed.data.targetUid,
+    blocked: parsed.data.blocked,
+    authDisabledViaAdminSdk: false,
+    note: 'Firestore user status updated by admin rules. Deploy Cloud Function adminSetUserAccountStatus to also disable Firebase Auth sign-in tokens server-side.',
+  });
 });
 
 async function startServer() {

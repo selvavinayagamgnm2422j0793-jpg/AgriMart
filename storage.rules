@@ -27,6 +27,13 @@ service firebase.storage {
       allow delete: if isSignedIn() && request.auth.uid == sellerId;
     }
 
+    // Customer review images: public read, verified owner write with type & 5MB size limit
+    match /reviews/{userId}/{fileName} {
+      allow read: if true;
+      allow write: if isSignedIn() && request.auth.uid == userId && isImage();
+      allow delete: if isSignedIn() && request.auth.uid == userId;
+    }
+
     // Farmer verification documents: strictly owner-only
     match /verifications/{sellerId}/{fileName} {
       allow read: if isSignedIn() && request.auth.uid == sellerId;

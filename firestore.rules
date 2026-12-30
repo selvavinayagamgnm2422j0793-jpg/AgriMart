@@ -230,7 +230,7 @@ service cloud.firestore {
         isValidOptStr(d, 'village', 120) &&
         isValidOptStr(d, 'pickupAddress', 300) &&
         d.deliveryAvailable is bool &&
-        d.status in ['active', 'draft', 'inactive'] &&
+        d.status in ['active', 'draft', 'inactive', 'archived'] &&
         isNonNegNum(d.rating) && d.rating <= 5 &&
         isNonNegNum(d.reviewCount) &&
         isNonNegNum(d.soldCount) &&
@@ -287,6 +287,7 @@ service cloud.firestore {
           'assignedPartnerPhone', 'estimatedDeliveryDate',
           'integrationStatus', 'integrationRequestId', 'integrationSyncedAt',
           'integrationLastError',
+          'cancellationReason', 'refundStatus', 'refundId',
           'sellerOrderIds', 'itemCount', 'createdAt', 'updatedAt'
         ]) &&
         isValidStr(d.orderNumber, 4, 40) &&
@@ -314,6 +315,9 @@ service cloud.firestore {
         isValidOptStr(d, 'integrationRequestId', 128) &&
         (!('integrationSyncedAt' in d) || d.integrationSyncedAt == null || d.integrationSyncedAt is timestamp) &&
         isValidOptStr(d, 'integrationLastError', 240) &&
+        isValidOptStr(d, 'cancellationReason', 300) &&
+        isValidOptStr(d, 'refundStatus', 40) &&
+        isValidOptStr(d, 'refundId', 120) &&
         isValidStringList(d, 'sellerOrderIds', 30) &&
         isPosNum(d.itemCount) &&
         d.createdAt is timestamp &&
@@ -545,13 +549,42 @@ service cloud.firestore {
 
     function isValidReview(d) {
       return d.keys().hasAll(['productId', 'customerId', 'customerName', 'rating', 'comment', 'verifiedPurchase', 'createdAt']) &&
-        d.keys().hasOnly(['productId', 'customerId', 'customerName', 'rating', 'comment', 'verifiedPurchase', 'createdAt']) &&
+        d.keys().hasOnly(['productId', 'customerId', 'customerName', 'orderId', 'sellerOrderId', 'rating', 'comment', 'images', 'verifiedPurchase', 'createdAt']) &&
         isValidId(d.productId) &&
         isValidId(d.customerId) &&
         isValidStr(d.customerName, 1, 120) &&
+        isValidOptStr(d, 'orderId', 128) &&
+        isValidOptStr(d, 'sellerOrderId', 128) &&
         (d.rating is int || d.rating is float) && d.rating >= 1 && d.rating <= 5 &&
         isValidStr(d.comment, 3, 800) &&
+        (!('images' in d) || isValidStringList(d, 'images', 4)) &&
         d.verifiedPurchase is bool &&
+        d.createdAt is timestamp;
+    }
+
+    function isValidFarmerMessage(d) {
+      return d.keys().hasAll([
+          'threadId', 'customerId', 'customerName', 'farmerId', 'farmerName',
+          'senderId', 'senderRole', 'text', 'readByCustomer', 'readByFarmer', 'createdAt'
+        ]) &&
+        d.keys().hasOnly([
+          'threadId', 'customerId', 'customerName', 'farmerId', 'farmerName',
+          'productId', 'productName', 'orderId',
+          'senderId', 'senderRole', 'text', 'readByCustomer', 'readByFarmer', 'createdAt'
+        ]) &&
+        isValidId(d.threadId) &&
+        isValidId(d.customerId) &&
+        isValidStr(d.customerName, 1, 120) &&
+        isValidId(d.farmerId) &&
+        isValidStr(d.farmerName, 1, 120) &&
+        isValidOptStr(d, 'productId', 128) &&
+        isValidOptStr(d, 'productName', 140) &&
+        isValidOptStr(d, 'orderId', 128) &&
+        isValidId(d.senderId) &&
+        d.senderRole in ['customer', 'farmer'] &&
+        isValidStr(d.text, 1, 1200) &&
+        d.readByCustomer is bool &&
+        d.readByFarmer is bool &&
         d.createdAt is timestamp;
     }
 
@@ -592,13 +625,17 @@ service cloud.firestore {
 
     function isValidSupportTicket(d) {
       return d.keys().hasAll(['userId', 'userName', 'subject', 'message', 'status', 'createdAt', 'updatedAt']) &&
-        d.keys().hasOnly(['userId', 'userName', 'subject', 'message', 'status', 'adminReply', 'createdAt', 'updatedAt']) &&
+        d.keys().hasOnly(['userId', 'userName', 'ticketCode', 'category', 'orderId', 'routedTo', 'subject', 'message', 'status', 'adminReply', 'createdAt', 'updatedAt']) &&
         isValidId(d.userId) &&
         isValidStr(d.userName, 1, 120) &&
+        isValidOptStr(d, 'ticketCode', 32) &&
+        (!('category' in d) || d.category in ['order', 'payment', 'delivery', 'general']) &&
+        isValidOptStr(d, 'orderId', 128) &&
+        isValidOptStr(d, 'routedTo', 64) &&
         isValidStr(d.subject, 3, 160) &&
         isValidStr(d.message, 5, 1500) &&
         isValidOptStr(d, 'adminReply', 1000) &&
-        d.status in ['open', 'in_progress', 'resolved'] &&
+        d.status in ['open', 'in_progress', 'resolved', 'closed'] &&
         d.createdAt is timestamp &&
         d.updatedAt is timestamp;
     }
@@ -918,7 +955,7 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
         ) ||
         (
-          isOwner(existing().customerId) && isVerified() &&
+          isOwner(existing().customerId) && isActiveUser() &&
           (
             (existing().status in ['Pending Payment', 'Confirmed'] && incoming().status == 'Cancelled') ||
             (existing().status == 'Delivered' && incoming().status == 'Return Requested')
@@ -1192,10 +1229,44 @@ service cloud.firestore {
       allow delete: if isValidId(notificationId) && (isOwner(existing().userId) || isAdmin());
     }
 
+    match /messages/{messageId} {
+      allow get: if isValidId(messageId) && (
+        isAdmin() ||
+        isOwner(existing().customerId) ||
+        isOwner(existing().farmerId)
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        existing().customerId == request.auth.uid ||
+        existing().farmerId == request.auth.uid
+      );
+      allow create: if isValidId(messageId) && isActiveUser() && isValidFarmerMessage(incoming()) &&
+        incoming().senderId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        (
+          (incoming().senderRole == 'customer' && incoming().customerId == request.auth.uid) ||
+          (incoming().senderRole == 'farmer' && incoming().farmerId == request.auth.uid)
+        );
+      allow update: if isValidId(messageId) && isActiveUser() && isValidFarmerMessage(incoming()) && (
+        isAdmin() ||
+        (
+          isOwner(existing().customerId) &&
+          incoming().text == existing().text &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['readByCustomer'])
+        ) ||
+        (
+          isOwner(existing().farmerId) &&
+          incoming().text == existing().text &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['readByFarmer'])
+        )
+      );
+      allow delete: if isValidId(messageId) && isAdmin();
+    }
+
     match /supportTickets/{ticketId} {
       allow get: if isValidId(ticketId) && (isOwner(existing().userId) || isAdmin());
       allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
-      allow create: if isValidId(ticketId) && isVerified() && isValidSupportTicket(incoming()) &&
+      allow create: if isValidId(ticketId) && isActiveUser() && isValidSupportTicket(incoming()) &&
         incoming().userId == request.auth.uid &&
         incoming().status == 'open' &&
         incoming().createdAt == request.time &&

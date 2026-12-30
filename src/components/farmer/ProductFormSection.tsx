@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Calendar,
   CheckCircle2,
+  ChevronDown,
   ImagePlus,
   Leaf,
   Loader2,
@@ -149,6 +150,9 @@ export function ProductFormSection({
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [uploadStatusText, setUploadStatusText] = useState('');
+  const [showOptionalDetails, setShowOptionalDetails] = useState(
+    Boolean(editingProduct?.harvestDate || editingProduct?.expiryDate)
+  );
 
   const addFilesInputRef = useRef<HTMLInputElement | null>(null);
   const replaceFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -546,9 +550,12 @@ export function ProductFormSection({
         {/* LEFT COLUMN: Form Sections */}
         <div className="space-y-6">
           {/* Section 1: Basic Information */}
-          <div className="bg-white border border-border-hairline rounded-2xl p-5 sm:p-6 space-y-5">
-            <div className="flex items-center gap-2.5 pb-3 border-b border-border-hairline">
-              <Sprout className="w-5 h-5 text-fresh-600" />
+          <div className="bg-white border border-border-hairline rounded-2xl p-5 sm:p-6 space-y-5 shadow-sm">
+            <div className="flex items-center gap-3 pb-3 border-b border-border-hairline">
+              <span className="w-7 h-7 rounded-lg bg-forest-900 text-white text-xs font-bold flex items-center justify-center tabular-nums">
+                01
+              </span>
+              <Sprout className="w-4 h-4 text-fresh-600" />
               <h3 className="font-display text-base font-bold text-forest-900">
                 Basic Product Information
               </h3>
@@ -657,11 +664,16 @@ export function ProductFormSection({
           </div>
 
           {/* Section 2: Pricing & Inventory */}
-          <div className="bg-white border border-border-hairline rounded-2xl p-5 sm:p-6 space-y-5">
+          <div className="bg-white border border-border-hairline rounded-2xl p-5 sm:p-6 space-y-5 shadow-sm">
             <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-border-hairline">
-              <h3 className="font-display text-base font-bold text-forest-900">
-                Pricing & Stock Management
-              </h3>
+              <div className="flex items-center gap-3">
+                <span className="w-7 h-7 rounded-lg bg-forest-900 text-white text-xs font-bold flex items-center justify-center tabular-nums">
+                  02
+                </span>
+                <h3 className="font-display text-base font-bold text-forest-900">
+                  Pricing &amp; Quantity
+                </h3>
+              </div>
               {discountPercent > 0 ? (
                 <span className="text-xs font-semibold text-fresh-600 tabular-nums">
                   {discountPercent}% discount · Save ₹{savingsPerUnit} per {unit}
@@ -792,87 +804,21 @@ export function ProductFormSection({
               </div>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-              <div className="space-y-1.5">
-                <label htmlFor="prod-min" className="text-xs font-semibold text-charcoal-700">
-                  Min Order Qty
-                </label>
-                <input
-                  id="prod-min"
-                  type="number"
-                  min={1}
-                  value={minOrderQty}
-                  onChange={(e) => setMinOrderQty(e.target.value)}
-                  className={`${fieldCls(Boolean(errors.minOrderQty))} tabular-nums`}
-                />
-                {errors.minOrderQty && (
-                  <p className="text-xs text-red-600">{errors.minOrderQty}</p>
-                )}
-              </div>
-
-              <div className="space-y-1.5">
-                <label htmlFor="prod-max" className="text-xs font-semibold text-charcoal-700">
-                  Max Order Qty
-                </label>
-                <input
-                  id="prod-max"
-                  type="number"
-                  min={1}
-                  value={maxOrderQty}
-                  onChange={(e) => setMaxOrderQty(e.target.value)}
-                  className={`${fieldCls(Boolean(errors.maxOrderQty))} tabular-nums`}
-                />
-                {errors.maxOrderQty && (
-                  <p className="text-xs text-red-600">{errors.maxOrderQty}</p>
-                )}
-              </div>
-
-              <div className="space-y-1.5">
-                <label htmlFor="prod-harvest" className="text-xs font-semibold text-charcoal-700 flex items-center gap-1">
-                  <Calendar className="w-3.5 h-3.5 text-fresh-600" />
-                  Harvest Date
-                </label>
-                <input
-                  id="prod-harvest"
-                  type="date"
-                  value={harvestDate}
-                  onChange={(e) => setHarvestDate(e.target.value)}
-                  className={fieldCls(false)}
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label htmlFor="prod-expiry" className="text-xs font-semibold text-charcoal-700">
-                  Expiry Date (Optional)
-                </label>
-                <input
-                  id="prod-expiry"
-                  type="date"
-                  value={expiryDate}
-                  min={harvestDate || undefined}
-                  onChange={(e) => {
-                    setExpiryDate(e.target.value);
-                    if (errors.expiryDate) setErrors((p) => ({ ...p, expiryDate: '' }));
-                  }}
-                  className={fieldCls(Boolean(errors.expiryDate))}
-                />
-                {errors.expiryDate && (
-                  <p className="text-xs text-red-600">{errors.expiryDate}</p>
-                )}
-              </div>
-            </div>
           </div>
 
-          {/* Section 3: Location & Pickup Address */}
-          <div className="bg-white border border-border-hairline rounded-2xl p-5 sm:p-6 space-y-5">
-            <div className="flex items-center gap-2.5 pb-3 border-b border-border-hairline">
-              <MapPin className="w-5 h-5 text-fresh-600" />
+          {/* Section 3: Location & Pickup Location */}
+          <div className="bg-white border border-border-hairline rounded-2xl p-5 sm:p-6 space-y-5 shadow-sm">
+            <div className="flex items-center gap-3 pb-3 border-b border-border-hairline">
+              <span className="w-7 h-7 rounded-lg bg-forest-900 text-white text-xs font-bold flex items-center justify-center tabular-nums">
+                03
+              </span>
+              <MapPin className="w-4 h-4 text-fresh-600" />
               <h3 className="font-display text-base font-bold text-forest-900">
-                Origin Location & Pickup Address
+                State, District &amp; Pickup Location
               </h3>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5">
                 <label htmlFor="prod-state" className="text-xs font-semibold text-charcoal-700">
                   State <span className="text-red-600">*</span>
@@ -915,24 +861,6 @@ export function ProductFormSection({
                 </select>
                 {errors.district && <p className="text-xs text-red-600">{errors.district}</p>}
               </div>
-
-              <div className="space-y-1.5">
-                <label htmlFor="prod-village" className="text-xs font-semibold text-charcoal-700">
-                  Village / Town
-                </label>
-                <input
-                  id="prod-village"
-                  value={village}
-                  maxLength={120}
-                  onChange={(e) => {
-                    setVillage(e.target.value);
-                    if (errors.village) setErrors((p) => ({ ...p, village: '' }));
-                  }}
-                  placeholder="e.g. Thiruvaiyaru"
-                  className={fieldCls(Boolean(errors.village))}
-                />
-                {errors.village && <p className="text-xs text-red-600">{errors.village}</p>}
-              </div>
             </div>
 
             <div className="space-y-1.5">
@@ -945,43 +873,162 @@ export function ProductFormSection({
                 maxLength={300}
                 value={pickupAddress}
                 onChange={(e) => setPickupAddress(e.target.value)}
-                placeholder="Farm gate, survey number, landmark, and PIN code for smooth pickup..."
+                placeholder="Farm gate, village, landmark, and PIN code for smooth pickup..."
                 className={fieldCls(false)}
               />
             </div>
+          </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-border-hairline">
-              <label className="flex items-center gap-3 p-3.5 rounded-xl bg-fresh-50 border border-border-hairline cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={deliveryAvailable}
-                  onChange={(e) => setDeliveryAvailable(e.target.checked)}
-                  className="w-4 h-4 accent-forest-900"
-                />
-                <div>
-                  <p className="text-xs font-semibold text-charcoal-900">Home Delivery Available</p>
-                  <p className="text-[11px] text-charcoal-500">
-                    Dispatch through Uzhavan Direct delivery partners
-                  </p>
-                </div>
-              </label>
-
-              <div className="space-y-1">
-                <label htmlFor="prod-status" className="text-xs font-semibold text-charcoal-700">
-                  Listing Visibility
-                </label>
-                <select
-                  id="prod-status"
-                  value={status}
-                  onChange={(e) => setStatus(e.target.value as ProductStatus)}
-                  className={`${fieldCls(false)} cursor-pointer`}
-                >
-                  <option value="active">Active — Publish immediately to Marketplace</option>
-                  <option value="draft">Draft — Save privately</option>
-                  <option value="inactive">Inactive — Hidden from customers</option>
-                </select>
+          {/* Collapsible Optional Details (preserves all existing fields cleanly) */}
+          <div className="bg-white border border-border-hairline rounded-2xl overflow-hidden shadow-sm">
+            <button
+              type="button"
+              onClick={() => setShowOptionalDetails((prev) => !prev)}
+              aria-expanded={showOptionalDetails}
+              className="w-full px-5 sm:px-6 py-4 flex items-center justify-between gap-3 text-left hover:bg-fresh-50/50 transition-colors cursor-pointer"
+            >
+              <div>
+                <p className="font-display text-sm font-bold text-forest-900">
+                  Additional Details (Optional)
+                </p>
+                <p className="text-xs text-charcoal-500 mt-0.5">
+                  Village, harvest &amp; expiry dates, min/max order quantity, delivery option, and visibility
+                </p>
               </div>
-            </div>
+              <ChevronDown
+                className={`w-4 h-4 text-forest-900 shrink-0 transition-transform duration-200 ${
+                  showOptionalDetails ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {showOptionalDetails && (
+              <div className="px-5 sm:px-6 pb-6 pt-2 space-y-4 border-t border-border-hairline">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                  <div className="space-y-1.5">
+                    <label htmlFor="prod-min" className="text-xs font-semibold text-charcoal-700">
+                      Min Order Qty
+                    </label>
+                    <input
+                      id="prod-min"
+                      type="number"
+                      min={1}
+                      value={minOrderQty}
+                      onChange={(e) => setMinOrderQty(e.target.value)}
+                      className={`${fieldCls(Boolean(errors.minOrderQty))} tabular-nums`}
+                    />
+                    {errors.minOrderQty && (
+                      <p className="text-xs text-red-600">{errors.minOrderQty}</p>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label htmlFor="prod-max" className="text-xs font-semibold text-charcoal-700">
+                      Max Order Qty
+                    </label>
+                    <input
+                      id="prod-max"
+                      type="number"
+                      min={1}
+                      value={maxOrderQty}
+                      onChange={(e) => setMaxOrderQty(e.target.value)}
+                      className={`${fieldCls(Boolean(errors.maxOrderQty))} tabular-nums`}
+                    />
+                    {errors.maxOrderQty && (
+                      <p className="text-xs text-red-600">{errors.maxOrderQty}</p>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="prod-harvest"
+                      className="text-xs font-semibold text-charcoal-700 flex items-center gap-1"
+                    >
+                      <Calendar className="w-3.5 h-3.5 text-fresh-600" />
+                      Harvest Date
+                    </label>
+                    <input
+                      id="prod-harvest"
+                      type="date"
+                      value={harvestDate}
+                      onChange={(e) => setHarvestDate(e.target.value)}
+                      className={fieldCls(false)}
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label htmlFor="prod-expiry" className="text-xs font-semibold text-charcoal-700">
+                      Expiry Date
+                    </label>
+                    <input
+                      id="prod-expiry"
+                      type="date"
+                      value={expiryDate}
+                      min={harvestDate || undefined}
+                      onChange={(e) => {
+                        setExpiryDate(e.target.value);
+                        if (errors.expiryDate) setErrors((p) => ({ ...p, expiryDate: '' }));
+                      }}
+                      className={fieldCls(Boolean(errors.expiryDate))}
+                    />
+                    {errors.expiryDate && (
+                      <p className="text-xs text-red-600">{errors.expiryDate}</p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="prod-village" className="text-xs font-semibold text-charcoal-700">
+                    Village / Town
+                  </label>
+                  <input
+                    id="prod-village"
+                    value={village}
+                    maxLength={120}
+                    onChange={(e) => {
+                      setVillage(e.target.value);
+                      if (errors.village) setErrors((p) => ({ ...p, village: '' }));
+                    }}
+                    placeholder="e.g. Thiruvaiyaru"
+                    className={fieldCls(Boolean(errors.village))}
+                  />
+                  {errors.village && <p className="text-xs text-red-600">{errors.village}</p>}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-border-hairline">
+                  <label className="flex items-center gap-3 p-3.5 rounded-xl bg-fresh-50 border border-border-hairline cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={deliveryAvailable}
+                      onChange={(e) => setDeliveryAvailable(e.target.checked)}
+                      className="w-4 h-4 accent-forest-900"
+                    />
+                    <div>
+                      <p className="text-xs font-semibold text-charcoal-900">Home Delivery Available</p>
+                      <p className="text-[11px] text-charcoal-500">
+                        Dispatch through Uzhavan Direct delivery partners
+                      </p>
+                    </div>
+                  </label>
+
+                  <div className="space-y-1">
+                    <label htmlFor="prod-status" className="text-xs font-semibold text-charcoal-700">
+                      Listing Visibility
+                    </label>
+                    <select
+                      id="prod-status"
+                      value={status}
+                      onChange={(e) => setStatus(e.target.value as ProductStatus)}
+                      className={`${fieldCls(false)} cursor-pointer`}
+                    >
+                      <option value="active">Active — Publish immediately to Marketplace</option>
+                      <option value="draft">Draft — Save privately</option>
+                      <option value="inactive">Inactive — Hidden from customers</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 

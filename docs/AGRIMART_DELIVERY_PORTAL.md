@@ -33,5 +33,5 @@ GCLOUD_PROJECT=demo-agrimart firebase emulators:exec --only firestore --project 
 - Functions TypeScript build: passed.
 - Six policy unit tests: passed (COD and recorded payment eligibility, cancellation, district authorization, address privacy, split-order aggregation).
 - Two Firestore emulator integration tests with fake data in demo-agrimart: passed (two named databases, pending offer, wrong role/district denied, concurrent acceptance, invalid status denied, complete status timeline; order trigger, duplicate prevention, decline and availability).
-- Delivery website: frozen Bun lockfile install, TypeScript check and Vite production build passed. Existing bundle-size warning is non-blocking.
+- Both frontend websites: frozen Bun lockfile install, TypeScript check and Vite production build passed, including AgriMart's newer button/dashboard changes. Existing bundle-size warning is non-blocking.
 - Live Firebase IAM, external payment capture, browser sign-in, notification delivery on the deployed sites and production Vercel deployment remain unverified. No live orders, payments, users, Firestore rules or databases were modified. Firebase CLI had no authorized account in this environment.

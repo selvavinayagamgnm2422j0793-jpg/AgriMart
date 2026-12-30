@@ -1,25 +1,28 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { motion } from 'framer-motion';
 import {
   AlertCircle,
   ArrowRight,
-  BarChart3,
   Bell,
   Boxes,
   CheckCircle2,
   Clock,
   ExternalLink,
-  IndianRupee,
   LayoutDashboard,
   Leaf,
+  Loader2,
   LogOut,
+  Mail,
   MapPin,
   Menu,
+  MessageCircle,
   Package,
   PackageCheck,
   PackageX,
   Pencil,
   Phone,
   Plus,
+  Send,
   ShieldAlert,
   ShoppingBag,
   Sprout,
@@ -35,6 +38,8 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import farmerHarvestHero from '../assets/images/farmer_harvest_hero_1798276276004.jpg';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { SafeImage } from '../components/SafeImage';
 import { ProductFormSection } from '../components/farmer/ProductFormSection';
 import {
@@ -61,9 +66,15 @@ import {
   updateStoreDetails,
 } from '../services/marketplaceService';
 import {
+  markThreadMessagesRead,
+  sendFarmerMessage,
+  subscribeUserMessages,
+} from '../services/messageService';
+import {
   computeDiscountPercent,
   type AppRoute,
   type CommissionRecord,
+  type FarmerMessage,
   type FarmerProfile,
   type NotificationItem,
   type OrderStatus,
@@ -78,7 +89,7 @@ interface FarmerDashboardProps {
   navigate: (next: AppRoute) => void;
 }
 
-export function FarmerDashboard({ initialTab = 'overview', navigate }: FarmerDashboardProps) {
+export function FarmerDashboard({ initialTab = 'add-product', navigate }: FarmerDashboardProps) {
   const { firebaseUser, profile, farmerStatus, isAdmin, logout } = useAuth();
   const { categories, refreshCatalog, pushToast } = useMarketplace();
   const [tab, setTab] = useState(
@@ -100,6 +111,11 @@ export function FarmerDashboard({ initialTab = 'overview', navigate }: FarmerDas
   const [commissions, setCommissions] = useState<CommissionRecord[]>([]);
   const [payouts, setPayouts] = useState<PayoutRecord[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [messages, setMessages] = useState<FarmerMessage[]>([]);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [replyDraft, setReplyDraft] = useState('');
+  const [sendingReply, setSendingReply] = useState(false);
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [loading, setLoading] = useState(true);
 
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
@@ -154,6 +170,9 @@ export function FarmerDashboard({ initialTab = 'overview', navigate }: FarmerDas
 
   useEffect(() => {
     void loadData();
+    if (!firebaseUser) return;
+    const unsubMessages = subscribeUserMessages(firebaseUser.uid, 'farmer', setMessages);
+    return () => unsubMessages();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [firebaseUser?.uid]);
 
@@ -161,35 +180,96 @@ export function FarmerDashboard({ initialTab = 'overview', navigate }: FarmerDas
   const totalCommission = useMemo(() => orders.reduce((s, o) => s + o.commissionAmount, 0), [orders]);
   const totalNet = useMemo(() => orders.reduce((s, o) => s + o.netFarmerAmount, 0), [orders]);
 
+  const nonArchivedProducts = useMemo(
+    () => products.filter((p) => p.status !== 'archived'),
+    [products]
+  );
+
   const chartData = useMemo(
     () =>
-      products.slice(0, 8).map((p) => ({
+      nonArchivedProducts.slice(0, 8).map((p) => ({
         name: p.name.slice(0, 14),
         sold: p.soldCount || 0,
         stock: p.stock || 0,
       })),
-    [products]
+    [nonArchivedProducts]
   );
 
   const activeProductCount = useMemo(
-    () => products.filter((p) => p.status === 'active' && p.stock > 0).length,
-    [products]
+    () => nonArchivedProducts.filter((p) => p.status === 'active' && p.stock > 0).length,
+    [nonArchivedProducts]
   );
   const outOfStockCount = useMemo(
-    () => products.filter((p) => p.stock <= 0).length,
-    [products]
+    () => nonArchivedProducts.filter((p) => p.stock <= 0).length,
+    [nonArchivedProducts]
   );
   const recentProducts = useMemo(
     () =>
-      [...products]
+      [...nonArchivedProducts]
         .sort(
           (a, b) =>
             (b.updatedAt?.seconds || b.createdAt?.seconds || 0) -
             (a.updatedAt?.seconds || a.createdAt?.seconds || 0)
         )
         .slice(0, 6),
-    [products]
+    [nonArchivedProducts]
   );
+
+  const messageThreads = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        threadId: string;
+        customerId: string;
+        customerName: string;
+        productId?: string;
+        productName?: string;
+        orderId?: string;
+        unread: number;
+        items: FarmerMessage[];
+        lastSec: number;
+      }
+    >();
+    for (const m of messages) {
+      const existing = map.get(m.threadId);
+      const sec = m.createdAt?.seconds || 0;
+      const isUnread = !m.readByFarmer && m.senderRole === 'customer';
+      if (existing) {
+        existing.items.push(m);
+        if (isUnread) existing.unread += 1;
+        if (sec > existing.lastSec) existing.lastSec = sec;
+      } else {
+        map.set(m.threadId, {
+          threadId: m.threadId,
+          customerId: m.customerId,
+          customerName: m.customerName,
+          productId: m.productId,
+          productName: m.productName,
+          orderId: m.orderId,
+          unread: isUnread ? 1 : 0,
+          items: [m],
+          lastSec: sec,
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => b.lastSec - a.lastSec);
+  }, [messages]);
+
+  const unreadMessageCount = useMemo(
+    () => messageThreads.reduce((s, th) => s + th.unread, 0),
+    [messageThreads]
+  );
+
+  const activeThread = useMemo(
+    () => messageThreads.find((th) => th.threadId === selectedThreadId) || messageThreads[0] || null,
+    [messageThreads, selectedThreadId]
+  );
+
+  useEffect(() => {
+    if (tab === 'messages' && activeThread && activeThread.unread > 0) {
+      void markThreadMessagesRead(activeThread.items, 'farmer');
+    }
+  }, [tab, activeThread]);
 
   if (!firebaseUser) {
     return (
@@ -372,19 +452,44 @@ export function FarmerDashboard({ initialTab = 'overview', navigate }: FarmerDas
     }
   };
 
+  const handleSendFarmerReply = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!activeThread || !replyDraft.trim() || !firebaseUser) return;
+    setSendingReply(true);
+    try {
+      await sendFarmerMessage({
+        threadId: activeThread.threadId,
+        customerId: activeThread.customerId,
+        customerName: activeThread.customerName,
+        farmerId: firebaseUser.uid,
+        farmerName: farmDisplayName,
+        productId: activeThread.productId,
+        productName: activeThread.productName,
+        orderId: activeThread.orderId,
+        senderId: firebaseUser.uid,
+        senderRole: 'farmer',
+        text: replyDraft.trim(),
+      });
+      setReplyDraft('');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Reply failed.', 'error');
+    } finally {
+      setSendingReply(false);
+    }
+  };
+
   const primaryNav = [
-    { id: 'overview', label: 'Dashboard', Icon: LayoutDashboard },
-    { id: 'products', label: 'My Products', count: products.length, Icon: Boxes },
+    { id: 'products', label: 'My Products', count: nonArchivedProducts.length, Icon: Boxes },
     { id: 'active-products', label: 'Active Products', count: activeProductCount, Icon: PackageCheck },
     { id: 'out-of-stock', label: 'Out of Stock', count: outOfStockCount, Icon: PackageX },
   ];
 
   const secondaryNav = [
-    { id: 'orders', label: 'Seller Orders', count: orders.length, Icon: ShoppingBag },
-    { id: 'earnings', label: 'Earnings & Payouts', Icon: IndianRupee },
-    { id: 'analytics', label: 'Sales Analytics', Icon: BarChart3 },
+    { id: 'orders', label: 'View Orders', count: orders.length, Icon: ShoppingBag },
+    { id: 'messages', label: 'Customer Messages', count: unreadMessageCount, Icon: MessageCircle },
     { id: 'store', label: 'Farm Profile', Icon: StoreIcon },
     { id: 'notifications', label: 'Notifications', count: unreadNotifCount, Icon: Bell },
+    { id: 'overview', label: 'Summary', Icon: LayoutDashboard },
   ];
 
   const renderNavButton = ({
@@ -513,9 +618,7 @@ export function FarmerDashboard({ initialTab = 'overview', navigate }: FarmerDas
       <div className="p-3 border-t border-white/10">
         <button
           type="button"
-          onClick={() => {
-            void logout().then(() => navigate({ page: 'login' }));
-          }}
+          onClick={() => setLogoutConfirmOpen(true)}
           className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-sm font-medium text-white/75 hover:text-white hover:bg-forest-800 transition-colors cursor-pointer"
         >
           <LogOut className="w-4 h-4 text-leaf-400" />
@@ -675,38 +778,43 @@ export function FarmerDashboard({ initialTab = 'overview', navigate }: FarmerDas
             {/* OVERVIEW TAB — Add Product First */}
             {tab === 'overview' && (
               <div className="space-y-6">
-                {/* Large Featured "Add New Product" Hero Card */}
-                <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-forest-950 via-forest-900 to-forest-800 text-white p-6 sm:p-8 shadow-lg shadow-forest-950/15">
-                  <div
-                    className="pointer-events-none absolute -right-12 -top-12 w-56 h-56 rounded-full bg-leaf-500/20 blur-2xl"
+                {/* Large Featured "Add New Product" Hero Card with Editorial Farm Produce Photo */}
+                <motion.div
+                  initial={{ opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
+                  className="relative overflow-hidden rounded-3xl bg-forest-950 text-white shadow-xl shadow-forest-950/15 border border-forest-800/60"
+                >
+                  <img
+                    src={farmerHarvestHero}
+                    alt=""
                     aria-hidden="true"
+                    className="absolute inset-0 w-full h-full object-cover object-right opacity-85"
                   />
                   <div
-                    className="pointer-events-none absolute right-6 bottom-4 opacity-10 hidden sm:block"
+                    className="absolute inset-0 bg-gradient-to-r from-forest-950 via-forest-950/90 to-forest-900/40"
                     aria-hidden="true"
-                  >
-                    <Sprout className="w-40 h-40 text-leaf-400" />
-                  </div>
+                  />
 
-                  <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6">
-                    <div className="space-y-2.5 max-w-xl">
-                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-leaf-400">
+                  <div className="relative z-10 p-6 sm:p-9 lg:p-10 flex flex-col lg:flex-row lg:items-center justify-between gap-7">
+                    <div className="space-y-3 max-w-xl">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-leaf-400 tracking-wide">
                         <Leaf className="w-4 h-4" />
-                        Direct Farm-to-Customer Listing
+                        Primary Action · Direct Farm Listing
                       </span>
-                      <h2 className="font-display text-2xl sm:text-3xl font-bold leading-tight">
-                        Ready to sell today&apos;s fresh harvest?
+                      <h2 className="font-display text-2xl sm:text-4xl font-bold leading-tight text-white">
+                        Add your fresh harvest and start selling today
                       </h2>
-                      <p className="text-sm text-white/80 leading-relaxed">
-                        Add your produce with photos, set your own selling price and market price, track stock, and publish directly to Uzhavan Direct customers.
+                      <p className="text-sm sm:text-[15px] text-white/85 leading-relaxed">
+                        Upload photos, set your selling price and market price, track available quantity, and reach Uzhavan Direct customers directly.
                       </p>
                     </div>
 
-                    <div className="flex flex-col sm:flex-row gap-3 shrink-0">
+                    <div className="flex flex-col sm:flex-row lg:flex-col gap-3 shrink-0">
                       <button
                         type="button"
                         onClick={handleOpenAddProduct}
-                        className="group inline-flex items-center justify-center gap-2.5 px-7 py-4 rounded-2xl bg-leaf-500 hover:bg-leaf-400 text-forest-950 font-display text-base font-bold shadow-lg transition-all duration-200 hover:-translate-y-0.5 cursor-pointer whitespace-nowrap"
+                        className="group inline-flex items-center justify-center gap-2.5 px-8 py-4 rounded-2xl bg-leaf-500 hover:bg-leaf-400 text-forest-950 font-display text-base font-bold shadow-lg shadow-black/20 transition-all duration-200 hover:-translate-y-0.5 cursor-pointer whitespace-nowrap"
                       >
                         <Plus className="w-5 h-5 stroke-[2.5] transition-transform duration-200 group-hover:rotate-90" />
                         <span>Add New Product</span>
@@ -714,14 +822,14 @@ export function FarmerDashboard({ initialTab = 'overview', navigate }: FarmerDas
                       <button
                         type="button"
                         onClick={() => handleOpenProducts('all')}
-                        className="inline-flex items-center justify-center gap-2 px-5 py-4 rounded-2xl bg-white/10 hover:bg-white/20 border border-white/20 text-white text-sm font-semibold transition-all duration-200 cursor-pointer whitespace-nowrap"
+                        className="inline-flex items-center justify-center gap-2 px-6 py-3 rounded-2xl bg-white/10 hover:bg-white/20 backdrop-blur-sm border border-white/25 text-white text-sm font-semibold transition-all duration-200 cursor-pointer whitespace-nowrap"
                       >
-                        <span>My Products</span>
+                        <span>View My Products</span>
                         <ArrowRight className="w-4 h-4" />
                       </button>
                     </div>
                   </div>
-                </div>
+                </motion.div>
 
                 {/* 3 Simple Product Statistics Cards */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -803,6 +911,12 @@ export function FarmerDashboard({ initialTab = 'overview', navigate }: FarmerDas
                             <span className="inline-flex items-center gap-1.5 tabular-nums">
                               <Phone className="w-3.5 h-3.5 text-leaf-600" />
                               {farmerProfile?.mobile || profile?.phone}
+                            </span>
+                          )}
+                          {(farmerProfile?.email || profile?.email || firebaseUser.email) && (
+                            <span className="inline-flex items-center gap-1.5">
+                              <Mail className="w-3.5 h-3.5 text-leaf-600" />
+                              {farmerProfile?.email || profile?.email || firebaseUser.email}
                             </span>
                           )}
                           {farmLocationText && (
@@ -1399,6 +1513,135 @@ export function FarmerDashboard({ initialTab = 'overview', navigate }: FarmerDas
               </form>
             )}
 
+            {/* CUSTOMER MESSAGES TAB */}
+            {tab === 'messages' && (
+              <div className="space-y-4">
+                <h2 className="font-display text-xl font-bold text-forest-900">
+                  Customer Messages
+                </h2>
+                {messageThreads.length === 0 ? (
+                  <div className="bg-white border border-border-hairline rounded-2xl p-10 text-center space-y-2 shadow-sm">
+                    <MessageCircle className="w-8 h-8 mx-auto text-leaf-600/60" />
+                    <p className="text-sm font-semibold text-forest-900">No messages yet</p>
+                    <p className="text-xs text-charcoal-500">
+                      Customer questions about your products and orders will appear here.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-[260px_1fr] bg-white border border-border-hairline rounded-2xl overflow-hidden shadow-sm min-h-[440px]">
+                    <div className="border-r border-border-hairline divide-y divide-border-hairline overflow-y-auto max-h-[520px]">
+                      {messageThreads.map((th) => {
+                        const selected = activeThread?.threadId === th.threadId;
+                        return (
+                          <button
+                            key={th.threadId}
+                            type="button"
+                            onClick={() => {
+                              setSelectedThreadId(th.threadId);
+                              void markThreadMessagesRead(th.items, 'farmer');
+                            }}
+                            className={`w-full p-3.5 text-left transition-colors cursor-pointer ${
+                              selected ? 'bg-fresh-50' : 'hover:bg-canvas-50'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <p className="text-xs font-bold text-forest-900 truncate">
+                                {th.customerName}
+                              </p>
+                              {th.unread > 0 && (
+                                <span className="px-1.5 py-0.5 rounded-full bg-harvest-500 text-white text-[10px] font-bold">
+                                  {th.unread}
+                                </span>
+                              )}
+                            </div>
+                            {th.productName && (
+                              <p className="text-[11px] text-leaf-700 truncate mt-0.5">
+                                {th.productName}
+                              </p>
+                            )}
+                            <p className="text-[11px] text-charcoal-500 truncate mt-0.5">
+                              {th.items[th.items.length - 1]?.text}
+                            </p>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {activeThread && (
+                      <div className="flex flex-col h-[520px]">
+                        <div className="px-4 py-3 border-b border-border-hairline bg-canvas-50">
+                          <p className="text-sm font-bold text-forest-900">
+                            {activeThread.customerName}
+                          </p>
+                          {activeThread.productName && (
+                            <p className="text-xs text-charcoal-500">{activeThread.productName}</p>
+                          )}
+                        </div>
+                        <div className="flex-1 overflow-y-auto p-4 space-y-2.5 bg-canvas-50/40">
+                          {activeThread.items.map((m) => {
+                            const mine = m.senderRole === 'farmer';
+                            return (
+                              <div
+                                key={m.id}
+                                className={`flex ${mine ? 'justify-end' : 'justify-start'}`}
+                              >
+                                <div
+                                  className={`max-w-[80%] rounded-2xl px-3.5 py-2 text-xs leading-relaxed ${
+                                    mine
+                                      ? 'bg-forest-900 text-white rounded-br-sm'
+                                      : 'bg-white border border-border-hairline text-charcoal-900 rounded-bl-sm'
+                                  }`}
+                                >
+                                  <p>{m.text}</p>
+                                  {m.createdAt?.seconds && (
+                                    <p
+                                      className={`text-[10px] mt-1 ${
+                                        mine ? 'text-mint-100/75' : 'text-charcoal-400'
+                                      }`}
+                                    >
+                                      {new Date(m.createdAt.seconds * 1000).toLocaleString('en-IN', {
+                                        day: 'numeric',
+                                        month: 'short',
+                                        hour: '2-digit',
+                                        minute: '2-digit',
+                                      })}
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                        <form
+                          onSubmit={(e) => void handleSendFarmerReply(e)}
+                          className="p-3 border-t border-border-hairline flex items-center gap-2 bg-white"
+                        >
+                          <input
+                            value={replyDraft}
+                            onChange={(e) => setReplyDraft(e.target.value)}
+                            placeholder="Reply to customer inquiry..."
+                            className="flex-1 px-3 py-2 rounded-xl border border-border-hairline text-xs focus:outline-none focus:border-forest-900"
+                          />
+                          <button
+                            type="submit"
+                            disabled={sendingReply || !replyDraft.trim()}
+                            className="btn-press p-2.5 rounded-xl bg-forest-900 text-white disabled:opacity-40 cursor-pointer"
+                            aria-label="Send reply"
+                          >
+                            {sendingReply ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <Send className="w-4 h-4" />
+                            )}
+                          </button>
+                        </form>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* NOTIFICATIONS TAB */}
             {tab === 'notifications' && (
               <div className="bg-white border border-border-hairline rounded-2xl p-6 space-y-3 shadow-sm">
@@ -1436,6 +1679,19 @@ export function FarmerDashboard({ initialTab = 'overview', navigate }: FarmerDas
           </section>
         </div>
       </main>
+
+      <ConfirmDialog
+        open={logoutConfirmOpen}
+        title="Sign Out?"
+        description="Are you sure you want to sign out of your Farmer Dashboard?"
+        confirmLabel="Sign Out"
+        cancelLabel="Stay Signed In"
+        onCancel={() => setLogoutConfirmOpen(false)}
+        onConfirm={() => {
+          setLogoutConfirmOpen(false);
+          void logout().then(() => navigate({ page: 'login' }));
+        }}
+      />
     </div>
   );
 }

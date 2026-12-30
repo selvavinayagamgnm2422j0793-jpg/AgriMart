@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   ArrowLeft,
+  BadgeCheck,
   Calendar,
   Heart,
+  ImagePlus,
   MapPin,
+  MessageCircle,
   Minus,
   Plus,
   ShoppingCart,
@@ -11,16 +14,20 @@ import {
   Store as StoreIcon,
   Truck,
 } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { ContactFarmerModal } from '../components/ContactFarmerModal';
 import { ProductCard } from '../components/ProductCard';
 import { SafeImage } from '../components/SafeImage';
 import { useAuth } from '../context/AuthContext';
 import { useMarketplace } from '../context/MarketplaceContext';
 import {
+  fetchCustomerSellerOrders,
   fetchProductById,
   fetchProductReviews,
   submitReview,
+  uploadProductImageWithProgress,
 } from '../services/marketplaceService';
-import type { AppRoute, Product, Review } from '../types';
+import type { AppRoute, Product, Review, SellerOrder } from '../types';
 
 interface ProductDetailPageProps {
   productId: string;
@@ -28,6 +35,7 @@ interface ProductDetailPageProps {
 }
 
 export function ProductDetailPage({ productId, navigate }: ProductDetailPageProps) {
+  const { t } = useTranslation();
   const { firebaseUser, profile } = useAuth();
   const { products, addToCart, wishlist, toggleWishlist, pushToast, refreshCatalog } =
     useMarketplace();
@@ -36,9 +44,13 @@ export function ProductDetailPage({ productId, navigate }: ProductDetailPageProp
   const [selectedImg, setSelectedImg] = useState(0);
   const [qty, setQty] = useState(1);
   const [reviews, setReviews] = useState<Review[]>([]);
+  const [deliveredOrder, setDeliveredOrder] = useState<SellerOrder | null>(null);
   const [ratingInput, setRatingInput] = useState(5);
   const [commentInput, setCommentInput] = useState('');
+  const [reviewImages, setReviewImages] = useState<string[]>([]);
+  const [uploadingImg, setUploadingImg] = useState(false);
   const [submittingReview, setSubmittingReview] = useState(false);
+  const [contactOpen, setContactOpen] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -75,10 +87,68 @@ export function ProductDetailPage({ productId, navigate }: ProductDetailPageProp
       .slice(0, 4);
   }, [product, products]);
 
+  useEffect(() => {
+    if (!firebaseUser || !productId) {
+      setDeliveredOrder(null);
+      return;
+    }
+    let active = true;
+    fetchCustomerSellerOrders(firebaseUser.uid)
+      .then((list) => {
+        if (!active) return;
+        const match = list.find(
+          (so) =>
+            so.status === 'Delivered' &&
+            so.items.some((item) => item.productId === productId)
+        );
+        setDeliveredOrder(match || null);
+      })
+      .catch(() => {
+        if (active) setDeliveredOrder(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [firebaseUser, productId]);
+
+  const alreadyReviewed = useMemo(() => {
+    if (!firebaseUser || !deliveredOrder) return false;
+    return reviews.some(
+      (r) =>
+        r.customerId === firebaseUser.uid &&
+        (r.sellerOrderId === deliveredOrder.id || !r.sellerOrderId)
+    );
+  }, [firebaseUser, deliveredOrder, reviews]);
+
+  const handleUploadReviewImage = async (file: File | null) => {
+    if (!file || !firebaseUser) return;
+    if (reviewImages.length >= 3) {
+      pushToast('Maximum 3 review photos allowed.', 'info');
+      return;
+    }
+    setUploadingImg(true);
+    try {
+      const url = await uploadProductImageWithProgress(firebaseUser.uid, file);
+      setReviewImages((prev) => [...prev, url]);
+    } catch {
+      pushToast('Could not upload review image.', 'error');
+    } finally {
+      setUploadingImg(false);
+    }
+  };
+
   const handleReviewSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!product || !firebaseUser) {
       navigate({ page: 'login' });
+      return;
+    }
+    if (!deliveredOrder) {
+      pushToast('Only customers with a delivered purchase of this product can submit feedback.', 'error');
+      return;
+    }
+    if (alreadyReviewed) {
+      pushToast('You have already reviewed this purchased item.', 'info');
       return;
     }
     if (commentInput.trim().length < 4) {
@@ -92,13 +162,20 @@ export function ProductDetailPage({ productId, navigate }: ProductDetailPageProp
         firebaseUser.uid,
         profile?.fullName || firebaseUser.displayName || 'Customer',
         ratingInput,
-        commentInput
+        commentInput,
+        {
+          orderId: deliveredOrder.mainOrderId,
+          sellerOrderId: deliveredOrder.id,
+          images: reviewImages,
+          verifiedPurchase: true,
+        }
       );
       setCommentInput('');
+      setReviewImages([]);
       const updatedRevs = await fetchProductReviews(product.id);
       setReviews(updatedRevs);
       await refreshCatalog();
-      pushToast('Thank you for reviewing this harvest.', 'success');
+      pushToast('Thank you for your verified review.', 'success');
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Could not post review.', 'error');
     } finally {
@@ -144,11 +221,14 @@ export function ProductDetailPage({ productId, navigate }: ProductDetailPageProp
     <main className="max-w-[1400px] mx-auto px-4 lg:px-6 py-8 space-y-12">
       <button
         type="button"
-        onClick={() => navigate({ page: 'catalog', categoryId: product.categoryId })}
+        onClick={() => {
+          if (window.history.length > 1) window.history.back();
+          else navigate({ page: 'catalog', categoryId: product.categoryId });
+        }}
         className="inline-flex items-center gap-1.5 text-sm font-medium text-charcoal-500 hover:text-forest-900 cursor-pointer"
       >
         <ArrowLeft className="w-4 h-4" />
-        Back to {product.categoryName}
+        {t('back')}
       </button>
 
       {/* Main PDP Split */}
@@ -272,10 +352,10 @@ export function ProductDetailPage({ productId, navigate }: ProductDetailPageProp
                 type="button"
                 disabled={product.stock <= 0}
                 onClick={() => addToCart(product, qty)}
-                className="inline-flex items-center justify-center gap-2 py-3 px-5 rounded-lg bg-forest-900 hover:bg-forest-800 text-white text-sm font-semibold disabled:opacity-40 cursor-pointer transition-colors"
+                className="btn-press inline-flex items-center justify-center gap-2 py-3 px-5 rounded-xl bg-forest-900 hover:bg-forest-800 text-white text-sm font-semibold disabled:opacity-40 cursor-pointer transition-colors"
               >
                 <ShoppingCart className="w-4 h-4" />
-                Add to Cart
+                {t('addToCart')}
               </button>
               <button
                 type="button"
@@ -284,20 +364,31 @@ export function ProductDetailPage({ productId, navigate }: ProductDetailPageProp
                   addToCart(product, qty);
                   navigate({ page: 'checkout' });
                 }}
-                className="py-3 px-5 rounded-lg bg-harvest-500 hover:bg-harvest-600 text-white text-sm font-semibold disabled:opacity-40 cursor-pointer transition-colors"
+                className="btn-press py-3 px-5 rounded-xl bg-harvest-500 hover:bg-harvest-600 text-white text-sm font-semibold disabled:opacity-40 cursor-pointer transition-colors"
               >
-                Buy Now
+                {t('buyNow')}
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={() => toggleWishlist(product.id)}
-              className="inline-flex items-center gap-2 text-xs font-semibold text-charcoal-700 hover:text-harvest-600 cursor-pointer"
-            >
-              <Heart className={`w-4 h-4 ${isSaved ? 'fill-harvest-500 text-harvest-500' : ''}`} />
-              {isSaved ? 'Saved in Wishlist' : 'Save to Wishlist'}
-            </button>
+            <div className="flex flex-wrap items-center gap-4">
+              <button
+                type="button"
+                onClick={() => toggleWishlist(product.id)}
+                className="inline-flex items-center gap-2 text-xs font-semibold text-charcoal-700 hover:text-harvest-600 cursor-pointer"
+              >
+                <Heart className={`w-4 h-4 ${isSaved ? 'fill-harvest-500 text-harvest-500' : ''}`} />
+                {isSaved ? t('savedInWishlist') : t('addToWishlist')}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setContactOpen(true)}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-forest-900 hover:text-fresh-600 cursor-pointer"
+              >
+                <MessageCircle className="w-4 h-4" />
+                {t('contactFarmer')}
+              </button>
+            </div>
           </div>
 
           <div className="space-y-3 text-sm text-charcoal-700 leading-relaxed">
@@ -360,7 +451,15 @@ export function ProductDetailPage({ productId, navigate }: ProductDetailPageProp
               {reviews.map((r) => (
                 <div key={r.id} className="p-5 rounded-xl bg-white border border-border-hairline space-y-2">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-semibold text-charcoal-900">{r.customerName}</span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-semibold text-charcoal-900">{r.customerName}</span>
+                      {r.verifiedPurchase && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-fresh-600 bg-fresh-50 px-2 py-0.5 rounded-md">
+                          <BadgeCheck className="w-3 h-3" />
+                          {t('verifiedPurchase')}
+                        </span>
+                      )}
+                    </div>
                     <span className="inline-flex items-center gap-0.5">
                       {Array.from({ length: r.rating }).map((_, i) => (
                         <Star key={i} className="w-3.5 h-3.5 fill-harvest-500 text-harvest-500" />
@@ -368,6 +467,18 @@ export function ProductDetailPage({ productId, navigate }: ProductDetailPageProp
                     </span>
                   </div>
                   <p className="text-sm text-charcoal-700 leading-relaxed">{r.comment}</p>
+                  {r.images && r.images.length > 0 && (
+                    <div className="flex gap-2 pt-1">
+                      {r.images.map((url, idx) => (
+                        <img
+                          key={idx}
+                          src={url}
+                          alt="Customer review photo"
+                          className="w-16 h-16 rounded-lg object-cover border border-border-hairline"
+                        />
+                      ))}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -375,23 +486,40 @@ export function ProductDetailPage({ productId, navigate }: ProductDetailPageProp
         </div>
 
         <form onSubmit={(e) => void handleReviewSubmit(e)} className="p-6 rounded-xl bg-canvas-50 border border-border-hairline space-y-4 h-fit">
-          <h3 className="font-display text-base font-bold text-charcoal-900">Write a review</h3>
+          <h3 className="font-display text-base font-bold text-charcoal-900">{t('giveFeedback')}</h3>
+          {firebaseUser && !deliveredOrder && (
+            <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5">
+              Verified reviews are unlocked after this product is delivered to you.
+            </p>
+          )}
+          {firebaseUser && deliveredOrder && alreadyReviewed && (
+            <p className="text-xs text-fresh-600 bg-fresh-50 border border-border-hairline rounded-lg p-2.5">
+              You have already submitted feedback for your delivered order item.
+            </p>
+          )}
           <div className="space-y-1.5">
-            <label className="text-xs font-semibold text-charcoal-700" htmlFor="review-rating">
-              Rating
+            <label className="text-xs font-semibold text-charcoal-700">
+              Rating ({ratingInput} / 5)
             </label>
-            <select
-              id="review-rating"
-              value={ratingInput}
-              onChange={(e) => setRatingInput(Number(e.target.value))}
-              className="w-full px-3 py-2 rounded-lg border border-border-hairline bg-white text-sm"
-            >
-              <option value={5}>5 — Excellent</option>
-              <option value={4}>4 — Good</option>
-              <option value={3}>3 — Average</option>
-              <option value={2}>2 — Below Average</option>
-              <option value={1}>1 — Poor</option>
-            </select>
+            <div className="flex items-center gap-1.5">
+              {[1, 2, 3, 4, 5].map((star) => (
+                <button
+                  key={star}
+                  type="button"
+                  onClick={() => setRatingInput(star)}
+                  aria-label={`Rate ${star} stars`}
+                  className="p-1 cursor-pointer"
+                >
+                  <Star
+                    className={`w-6 h-6 ${
+                      star <= ratingInput
+                        ? 'fill-harvest-500 text-harvest-500'
+                        : 'text-charcoal-300'
+                    }`}
+                  />
+                </button>
+              ))}
+            </div>
           </div>
           <div className="space-y-1.5">
             <label className="text-xs font-semibold text-charcoal-700" htmlFor="review-comment">
@@ -407,15 +535,54 @@ export function ProductDetailPage({ productId, navigate }: ProductDetailPageProp
               maxLength={800}
             />
           </div>
+          {firebaseUser && deliveredOrder && !alreadyReviewed && (
+            <div className="space-y-2">
+              <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-forest-900 cursor-pointer hover:underline">
+                <ImagePlus className="w-4 h-4" />
+                {uploadingImg ? 'Uploading photo...' : 'Add optional photo'}
+                <input
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  className="hidden"
+                  onChange={(e) => void handleUploadReviewImage(e.target.files?.[0] || null)}
+                />
+              </label>
+              {reviewImages.length > 0 && (
+                <div className="flex gap-2">
+                  {reviewImages.map((url, idx) => (
+                    <img
+                      key={idx}
+                      src={url}
+                      alt="Preview"
+                      className="w-12 h-12 rounded-lg object-cover border border-border-hairline"
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           <button
             type="submit"
-            disabled={submittingReview}
-            className="w-full py-2.5 rounded-lg bg-forest-900 hover:bg-forest-800 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+            disabled={submittingReview || (Boolean(firebaseUser) && (!deliveredOrder || alreadyReviewed))}
+            className="btn-press w-full py-2.5 rounded-xl bg-forest-900 hover:bg-forest-800 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
           >
-            {firebaseUser ? (submittingReview ? 'Submitting...' : 'Submit Review') : 'Sign in to Review'}
+            {firebaseUser ? (submittingReview ? 'Submitting...' : t('submit')) : 'Sign in to Review'}
           </button>
         </form>
       </section>
+
+      <ContactFarmerModal
+        open={contactOpen}
+        onClose={() => setContactOpen(false)}
+        farmerId={product.sellerId}
+        farmerName={product.farmerName || product.storeName}
+        productId={product.id}
+        productName={product.name}
+        onRequireLogin={() => {
+          setContactOpen(false);
+          navigate({ page: 'login' });
+        }}
+      />
 
       {/* Related Products */}
       {related.length > 0 && (

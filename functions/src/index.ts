@@ -1,6 +1,11 @@
+import { getAuth } from 'firebase-admin/auth';
 import { FieldValue } from 'firebase-admin/firestore';
 import { logger } from 'firebase-functions';
-import { onDocumentCreated, onDocumentWritten } from 'firebase-functions/v2/firestore';
+import {
+  onDocumentCreated,
+  onDocumentUpdated,
+  onDocumentWritten,
+} from 'firebase-functions/v2/firestore';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
 import { z } from 'zod';
 import {
@@ -124,6 +129,7 @@ export const onOrderPaidCreateDeliveryRequest = onDocumentWritten(
     for (const soDoc of sellerOrdersSnap.docs) {
       const sellerOrderId = soDoc.id;
       const so = soDoc.data() as Record<string, unknown>;
+      if (['Cancelled', 'Refunded', 'Delivered', 'Return Requested'].includes(String(so.status))) continue;
       const sellerId = String(so.sellerId || '');
       const sellerOrderNumber = String(so.sellerOrderNumber || sellerOrderId);
       const storeName = String(so.storeName || 'Farm Store').slice(0, 120);
@@ -160,7 +166,7 @@ export const onOrderPaidCreateDeliveryRequest = onDocumentWritten(
       }
 
       const batch = db.batch();
-      batch.set(db.collection('deliveryRequests').doc(reqId), {
+      batch.create(db.collection('deliveryRequests').doc(reqId), {
         orderId,
         orderNumber,
         sellerOrderId,
@@ -225,7 +231,15 @@ export const onOrderPaidCreateDeliveryRequest = onDocumentWritten(
         );
       }
 
-      await batch.commit();
+      try {
+        await batch.commit();
+      } catch (err) {
+        // Another invocation may have created the same deterministic request.
+        // create() prevents a retry from resetting an already accepted request.
+        if ((err as { code?: number }).code !== 6) throw err;
+        const existing = await db.collection('deliveryRequests').doc(reqId).get();
+        if (!existing.exists) throw err;
+      }
       createdRequestIds.push(reqId);
     }
 
@@ -491,6 +505,9 @@ export const updateDeliveryStatus = onCall(callableOptions, async (request) => {
     if (!orderSnap.exists || !sellerOrderSnap.exists ||
         !eligibleOrder(orderSnap.data()!, req, sellerOrderSnap.data()!)) {
       throw new HttpsError('failed-precondition', 'This order is not eligible for delivery.');
+    }
+    if (sellerOrderSnap.data()?.deliveryPartnerId && sellerOrderSnap.data()?.deliveryPartnerId !== partner.userId) {
+      throw new HttpsError('permission-denied', 'This seller order has been assigned to another partner.');
     }
     const [siblingSnaps, shipSnap] = await Promise.all([
       tx.get(db.collection('sellerOrders').where('mainOrderId', '==', orderId)),
@@ -819,6 +836,7 @@ export const listPortalDeliveryRequests = onCall(callableOptions, async (request
       db.collection('sellerOrders').doc(req.sellerOrderId).get()
     ]);
     if (!order.exists || !seller.exists) return null;
+    if (seller.data()?.deliveryPartnerId && seller.data()?.deliveryPartnerId !== partner.userId) return null;
     if (!eligibleOrder(order.data()!, req, seller.data()!) &&
         !(own && ['delivered', 'cancelled'].includes(req.status))) return null;
     // Completed/cancelled history must not retain personal address details.
@@ -841,3 +859,136 @@ export const setPortalAvailability = onCall(callableOptions, async request => {
   });
   return { available: parsed.data.available };
 });
+/**
+ * 8. adminSetUserAccountStatus (2nd Gen Callable — Admin Only)
+ * Blocks/unblocks a user in BOTH Firebase Auth (revoking tokens via disabled flag)
+ * and Firestore `users/{uid}`, preventing self-block and admin-account modification.
+ */
+const AdminBlockUserSchema = z.object({
+  targetUid: z.string().min(4).max(128),
+  blocked: z.boolean(),
+});
+
+export const adminSetUserAccountStatus = onCall(callableOptions, async (request) => {
+  assertAppCheckIfEnabled(request);
+  if (!request.auth) {
+    throw new HttpsError('unauthenticated', 'Please sign in first.');
+  }
+
+  const caller = await verifyCallerRole(request.auth.uid);
+  if (!caller.isAdmin) {
+    throw new HttpsError('permission-denied', 'Administrator permission is required.');
+  }
+
+  const parsed = AdminBlockUserSchema.safeParse(request.data);
+  if (!parsed.success) {
+    throw new HttpsError('invalid-argument', 'Valid targetUid and blocked boolean required.');
+  }
+
+  const { targetUid, blocked } = parsed.data;
+  if (targetUid === caller.uid) {
+    throw new HttpsError('failed-precondition', 'Administrators cannot block their own account.');
+  }
+
+  const targetRef = db.collection('users').doc(targetUid);
+  const targetSnap = await targetRef.get();
+  if (!targetSnap.exists) {
+    throw new HttpsError('not-found', 'Target user profile not found.');
+  }
+  const targetData = targetSnap.data() as { role?: string; email?: string; fullName?: string };
+  if (targetData.role === 'admin') {
+    throw new HttpsError('failed-precondition', 'Administrator accounts cannot be blocked here.');
+  }
+
+  await getAuth().updateUser(targetUid, { disabled: blocked });
+  if (blocked) {
+    await getAuth().revokeRefreshTokens(targetUid);
+  }
+
+  const nextStatus = blocked ? 'suspended' : 'active';
+  await targetRef.update({
+    status: nextStatus,
+    updatedAt: FieldValue.serverTimestamp(),
+  });
+
+  await db.collection('auditLogs').add({
+    actorUid: caller.uid,
+    actorEmail: request.auth.token.email || 'admin',
+    action: blocked ? 'block_user' : 'unblock_user',
+    entityType: 'users',
+    entityId: targetUid,
+    summary: `${blocked ? 'Blocked' : 'Unblocked'} user ${targetData.fullName || targetUid} (${targetData.email || ''}).`,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+
+  return { ok: true, targetUid, status: nextStatus, authDisabled: blocked };
+});
+
+/**
+ * 9. onSellerOrderCancelledRestoreStock (2nd Gen Firestore Trigger)
+ * Atomically restores reserved product inventory when a sellerOrder transitions
+ * to 'Cancelled', and cancels any open deliveryRequest for that sellerOrder.
+ */
+export const onSellerOrderCancelledRestoreStock = onDocumentUpdated(
+  {
+    region: REGION,
+    database: DATABASE_ID,
+    document: 'sellerOrders/{sellerOrderId}',
+  },
+  async (event) => {
+    const before = event.data?.before.data() as Record<string, unknown> | undefined;
+    const after = event.data?.after.data() as Record<string, unknown> | undefined;
+    if (!before || !after) return;
+
+    if (before.status === 'Cancelled' || after.status !== 'Cancelled') {
+      return;
+    }
+
+    const sellerOrderId = event.params.sellerOrderId;
+    const items = Array.isArray(after.items)
+      ? (after.items as Array<{ productId?: string; quantity?: number }>)
+      : [];
+
+    if (items.length > 0) {
+      await db.runTransaction(async (tx) => {
+        for (const item of items) {
+          const productId = String(item.productId || '');
+          const qty = Math.max(0, Math.floor(Number(item.quantity || 0)));
+          if (!productId || qty <= 0) continue;
+
+          const prodRef = db.collection('products').doc(productId);
+          const prodSnap = await tx.get(prodRef);
+          if (!prodSnap.exists) continue;
+          const currentStock = Number(prodSnap.data()?.stock || 0);
+          tx.update(prodRef, {
+            stock: currentStock + qty,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
+      });
+    }
+
+    // Cancel any open/unpicked delivery request for this sellerOrder
+    const reqSnap = await db
+      .collection('deliveryRequests')
+      .where('sellerOrderId', '==', sellerOrderId)
+      .get();
+
+    const batch = db.batch();
+    let changed = false;
+    for (const d of reqSnap.docs) {
+      const reqStatus = String(d.data()?.status || '');
+      if (reqStatus === 'pending' || reqStatus === 'accepted') {
+        batch.update(d.ref, {
+          status: 'cancelled',
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        changed = true;
+      }
+    }
+    if (changed) {
+      await batch.commit();
+    }
+    logger.info('seller_order_cancelled_stock_restored', { sellerOrderId, itemCount: items.length });
+  }
+);
