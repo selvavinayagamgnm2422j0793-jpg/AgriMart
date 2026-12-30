@@ -199,7 +199,7 @@ function AgriMartShell() {
       case 'customer':
         return <CustomerDashboard key={route.tab || 'orders'} initialTab={route.tab} navigate={navigate} />;
       case 'farmer':
-        return <FarmerDashboard key={route.tab || 'add-product'} initialTab={route.tab} navigate={navigate} />;
+        return <FarmerDashboard initialTab={route.tab} navigate={navigate} />;
       case 'delivery':
         return <DeliveryDashboard key={route.tab || 'requests'} initialTab={route.tab} navigate={navigate} />;
       case 'admin':
@@ -209,7 +209,17 @@ function AgriMartShell() {
     }
   };
 
+  const isFarmerPortal = route.page === 'farmer';
   const transitionKey = `${route.page}-${'productId' in route ? route.productId : ''}-${'storeId' in route ? route.storeId : ''}`;
+
+  if (isFarmerPortal) {
+    return (
+      <div className="min-h-screen flex flex-col bg-[#DCEED8]/45 text-[#174D32]">
+        <div className="flex-1">{renderPage()}</div>
+        <ToastStack />
+      </div>
+    );
+  }
 
   return (
     <div

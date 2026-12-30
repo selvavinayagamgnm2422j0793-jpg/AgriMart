@@ -150,9 +150,7 @@ export function ProductFormSection({
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [uploadStatusText, setUploadStatusText] = useState('');
-  const [showOptionalDetails, setShowOptionalDetails] = useState(
-    Boolean(editingProduct?.harvestDate || editingProduct?.expiryDate)
-  );
+  const [showOptionalDetails, setShowOptionalDetails] = useState(true);
 
   const addFilesInputRef = useRef<HTMLInputElement | null>(null);
   const replaceFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1285,12 +1283,12 @@ export function ProductFormSection({
             {saving ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
-                {uploadStatusText || 'Saving...'}
+                {uploadStatusText || 'Publishing...'}
               </>
             ) : editingProduct ? (
               'Update Product'
             ) : (
-              'Add Product'
+              'Publish Product'
             )}
           </button>
         </div>
