@@ -17,7 +17,9 @@ import {
   REGION,
   WORKFLOW_NEXT,
 } from './config';
-import { db, messaging } from './firebase';
+import { db, deliveryPortalDb, messaging } from './firebase';
+import { requirePortalPartner } from './portalAuth';
+import { aggregateDeliveryStatus, coversDistrict, eligibleOrder, portalCard } from './portalPolicy';
 
 const callableOptions = {
   region: REGION,
@@ -34,17 +36,22 @@ function assertAppCheckIfEnabled(request: { app?: unknown }): void {
 }
 
 // ---- Zod Validation Schemas ----
+const requestIdSchema = z.string().min(4).max(140).regex(/^[A-Za-z0-9_-]+$/);
+const sourceSchema = z.literal('delivery_portal').optional();
 const AcceptSchema = z.object({
-  requestId: z.string().min(4).max(140),
+  requestId: requestIdSchema,
+  source: sourceSchema,
 });
 
 const RejectSchema = z.object({
-  requestId: z.string().min(4).max(140),
+  requestId: requestIdSchema,
+  source: sourceSchema,
   reason: z.string().max(240).optional(),
 });
 
 const UpdateStatusSchema = z.object({
-  requestId: z.string().min(4).max(140),
+  requestId: requestIdSchema,
+  source: sourceSchema,
   nextStatus: z.enum([
     'pickup_confirmed',
     'picked_up',
@@ -61,7 +68,7 @@ const UpdateStatusSchema = z.object({
 });
 
 const TrackingSchema = z.object({
-  orderId: z.string().min(4).max(140),
+  orderId: requestIdSchema,
 });
 
 /**
@@ -84,7 +91,9 @@ export const onOrderPaidCreateDeliveryRequest = onDocumentWritten(
     const order = afterSnap.data() as Record<string, unknown>;
     const paymentMethod = String(order.paymentMethod || '');
     const paymentStatus = String(order.paymentStatus || '');
-    const isEligible = paymentMethod === 'cod' || paymentStatus === 'paid';
+    const isEligible = !['Cancelled', 'Refunded', 'Delivered', 'Return Requested'].includes(String(order.orderStatus)) &&
+      ((paymentMethod === 'cod' && ['pending', 'paid'].includes(paymentStatus)) ||
+       (paymentMethod === 'razorpay' && paymentStatus === 'paid' && !!order.razorpayPaymentId));
 
     if (!isEligible) return;
 
@@ -248,7 +257,9 @@ export const acceptDeliveryRequest = onCall(callableOptions, async (request) => 
     throw new HttpsError('invalid-argument', 'A valid requestId is required.');
   }
 
-  const partner = await requireApprovedDeliveryPartner(request.auth.uid);
+  const portal = parsed.data.source === 'delivery_portal'
+    ? await requirePortalPartner(request.auth) : null;
+  const partner = portal ?? await requireApprovedDeliveryPartner(request.auth.uid);
   if (!partner.isAvailable) {
     throw new HttpsError('failed-precondition', 'Turn on availability before accepting deliveries.');
   }
@@ -286,6 +297,16 @@ export const acceptDeliveryRequest = onCall(callableOptions, async (request) => 
       tx.get(orderRef),
       tx.get(sellerOrderRef),
     ]);
+    if (!orderSnap.exists || !sellerOrderSnap.exists ||
+        !eligibleOrder(orderSnap.data()!, req, sellerOrderSnap.data()!)) {
+      throw new HttpsError('failed-precondition', 'This order is not eligible for delivery.');
+    }
+    if (sellerOrderSnap.data()?.deliveryPartnerId && sellerOrderSnap.data()?.deliveryPartnerId !== partner.userId) {
+      throw new HttpsError('already-exists', 'This seller order already has an assigned partner.');
+    }
+    if (portal && !coversDistrict(req, portal.district)) {
+      throw new HttpsError('permission-denied', 'This order is outside your pickup district.');
+    }
 
     tx.update(reqRef, {
       status: 'accepted',
@@ -369,7 +390,9 @@ export const rejectDeliveryRequest = onCall(callableOptions, async (request) => 
     throw new HttpsError('invalid-argument', 'A valid requestId is required.');
   }
 
-  const partner = await requireApprovedDeliveryPartner(request.auth.uid);
+  const portal = parsed.data.source === 'delivery_portal'
+    ? await requirePortalPartner(request.auth) : null;
+  const partner = portal ?? await requireApprovedDeliveryPartner(request.auth.uid);
   const { requestId } = parsed.data;
   const reqRef = db.collection('deliveryRequests').doc(requestId);
 
@@ -381,6 +404,9 @@ export const rejectDeliveryRequest = onCall(callableOptions, async (request) => 
     const data = snap.data() as Record<string, unknown>;
     if (data.status !== 'pending' || data.assignedPartnerId !== null) {
       throw new HttpsError('failed-precondition', 'Only pending requests can be declined.');
+    }
+    if (portal && !coversDistrict(data, portal.district)) {
+      throw new HttpsError('permission-denied', 'This order is outside your pickup district.');
     }
     tx.update(reqRef, {
       rejectedBy: FieldValue.arrayUnion(partner.userId),
@@ -407,7 +433,9 @@ export const updateDeliveryStatus = onCall(callableOptions, async (request) => {
     throw new HttpsError('invalid-argument', 'Invalid status update payload.');
   }
 
-  const partner = await requireApprovedDeliveryPartner(request.auth.uid);
+  const portal = parsed.data.source === 'delivery_portal'
+    ? await requirePortalPartner(request.auth) : null;
+  const partner = portal ?? await requireApprovedDeliveryPartner(request.auth.uid);
   const { requestId, nextStatus, note, location } = parsed.data;
 
   const reqRef = db.collection('deliveryRequests').doc(requestId);
@@ -460,6 +488,18 @@ export const updateDeliveryStatus = onCall(callableOptions, async (request) => {
       tx.get(sellerOrderRef),
     ]);
 
+    if (!orderSnap.exists || !sellerOrderSnap.exists ||
+        !eligibleOrder(orderSnap.data()!, req, sellerOrderSnap.data()!)) {
+      throw new HttpsError('failed-precondition', 'This order is not eligible for delivery.');
+    }
+    const [siblingSnaps, shipSnap] = await Promise.all([
+      tx.get(db.collection('sellerOrders').where('mainOrderId', '==', orderId)),
+      tx.get(db.collection('shipments').where('sellerOrderId', '==', sellerOrderId).limit(1))
+    ]);
+    const aggregate = aggregateDeliveryStatus(siblingSnaps.docs.map(doc =>
+      doc.id === sellerOrderId ? mappedOrderStatus : String(doc.data().status || 'Confirmed')
+    ));
+
     tx.update(reqRef, {
       status: nextStatus,
       ...(validLocation ? { liveLocation: validLocation } : {}),
@@ -476,10 +516,10 @@ export const updateDeliveryStatus = onCall(callableOptions, async (request) => {
       { merge: true }
     );
 
-    if (orderSnap.exists && orderSnap.data()?.assignedPartnerId === partner.userId) {
+    if (orderSnap.exists) {
       tx.update(orderRef, {
-        deliveryStatus: nextStatus,
-        orderStatus: mappedOrderStatus,
+        deliveryStatus: aggregate,
+        orderStatus: DELIVERY_TO_ORDER_STATUS[aggregate] || 'Confirmed',
         updatedAt: FieldValue.serverTimestamp(),
       });
     }
@@ -508,6 +548,20 @@ export const updateDeliveryStatus = onCall(callableOptions, async (request) => {
       }
     );
 
+    if (!shipSnap.empty) {
+      tx.update(shipSnap.docs[0].ref, {
+        deliveryPartnerId: partner.userId,
+        deliveryPartnerName: partner.fullName,
+        status: mappedOrderStatus,
+        history: FieldValue.arrayUnion({
+          status: mappedOrderStatus,
+          note: `Updated by ${partner.fullName}`,
+          timestamp: nowIso,
+        }),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+
     return {
       ok: true,
       requestId,
@@ -517,28 +571,6 @@ export const updateDeliveryStatus = onCall(callableOptions, async (request) => {
       orderStatus: mappedOrderStatus,
     };
   });
-
-  // Also mirror shipment history outside transaction (non-blocking)
-  if (updated.sellerOrderId) {
-    const shipSnap = await db
-      .collection('shipments')
-      .where('sellerOrderId', '==', updated.sellerOrderId)
-      .limit(1)
-      .get();
-    if (!shipSnap.empty) {
-      await shipSnap.docs[0].ref.update({
-        deliveryPartnerId: partner.userId,
-        deliveryPartnerName: partner.fullName,
-        status: updated.orderStatus,
-        history: FieldValue.arrayUnion({
-          status: updated.orderStatus,
-          note: `Updated by ${partner.fullName}`,
-          timestamp: nowIso,
-        }),
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-    }
-  }
 
   return updated;
 });
@@ -561,6 +593,8 @@ export const notifyDeliveryPartners = onDocumentCreated(
     const req = snap.data() as Record<string, unknown>;
     if (req.status !== 'pending') return;
     if (req.paymentMethod !== 'cod' && req.paymentStatus !== 'paid') return;
+    const [parent, seller] = await Promise.all([db.collection('orders').doc(String(req.orderId)).get(), db.collection('sellerOrders').doc(String(req.sellerOrderId)).get()]);
+    if (!parent.exists || !seller.exists || !eligibleOrder(parent.data()!, req, seller.data()!)) return;
 
     const partnersSnap = await db
       .collection('deliveryPartners')
@@ -724,7 +758,7 @@ export const getOrderTracking = onCall(callableOptions, async (request) => {
     db.collection('trackingEvents').where('orderId', '==', orderId).get(),
   ]);
 
-  const requests = requestsSnap.docs.map((d) => ({
+  const requests: Array<Record<string, unknown> & {id: string}> = requestsSnap.docs.map((d) => ({
     id: d.id,
     ...(d.data() as Record<string, unknown>),
   }));
@@ -741,18 +775,69 @@ export const getOrderTracking = onCall(callableOptions, async (request) => {
     throw new HttpsError('permission-denied', 'You are not authorized to view this order tracking.');
   }
 
+  const canSeeAll = caller.isAdmin || isOwnerCustomer;
+  const scopedRequests = canSeeAll ? requests : requests.filter(r =>
+    r.sellerId === caller.uid || r.assignedPartnerId === caller.uid
+  );
+  const visibleIds = new Set(scopedRequests.map(r => r.id));
   return {
     orderId,
     orderNumber: order.orderNumber || orderId,
     orderStatus: order.orderStatus || 'Confirmed',
     deliveryStatus: order.deliveryStatus || 'pending',
-    assignedPartnerName: order.assignedPartnerName || null,
-    assignedPartnerPhone: order.assignedPartnerPhone || null,
+    assignedPartnerName: canSeeAll || isAssignedPartner ? order.assignedPartnerName || null : null,
+    assignedPartnerPhone: canSeeAll || isAssignedPartner ? order.assignedPartnerPhone || null : null,
     integrationStatus: order.integrationStatus || 'pending',
-    requests,
-    events: eventsSnap.docs.map((d) => ({
-      id: d.id,
-      ...(d.data() as Record<string, unknown>),
-    })),
+    requests: scopedRequests,
+    events: eventsSnap.docs
+      .filter(d => canSeeAll || visibleIds.has(String(d.data().requestId)))
+      .map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) })),
   };
+});
+
+
+/** Separate delivery portal: authenticated, bounded offers and assigned jobs from AgriMart's database. */
+export const listPortalDeliveryRequests = onCall(callableOptions, async (request) => {
+  assertAppCheckIfEnabled(request);
+  if (!request.auth) throw new HttpsError('unauthenticated', 'Please sign in first.');
+  const partner = await requirePortalPartner(request.auth);
+  const [pending, assigned] = await Promise.all([
+    partner.isAvailable ? db.collection('deliveryRequests').where('pickupAddress.district', '==', partner.zoneDistrict).where('status', '==', 'pending').limit(40).get() : Promise.resolve(null),
+    db.collection('deliveryRequests').where('assignedPartnerId', '==', partner.userId).limit(100).get()
+  ]);
+  const candidates = [...(pending?.docs || []), ...assigned.docs];
+  const cards = await Promise.all(candidates.map(async doc => {
+    const req = doc.data();
+    const own = req.assignedPartnerId === partner.userId;
+    if (!own && (req.status !== 'pending' || req.assignedPartnerId !== null ||
+        !coversDistrict(req, partner.district) ||
+        (Array.isArray(req.rejectedBy) && req.rejectedBy.includes(partner.userId)))) return null;
+    if (typeof req.orderId !== 'string' || typeof req.sellerOrderId !== 'string' ||
+        req.orderId.includes('/') || req.sellerOrderId.includes('/')) return null;
+    const [order, seller] = await Promise.all([
+      db.collection('orders').doc(req.orderId).get(),
+      db.collection('sellerOrders').doc(req.sellerOrderId).get()
+    ]);
+    if (!order.exists || !seller.exists) return null;
+    if (!eligibleOrder(order.data()!, req, seller.data()!) &&
+        !(own && ['delivered', 'cancelled'].includes(req.status))) return null;
+    // Completed/cancelled history must not retain personal address details.
+    return portalCard(doc.id, req, own && !['delivered', 'cancelled'].includes(req.status), seller.data()!, order.data()!);
+  }));
+  return { district: partner.district, available: partner.isAvailable, requests: cards.filter(card => card !== null) };
+});
+
+
+/** Availability is changed only for the verified caller's own linked portal partner record. */
+export const setPortalAvailability = onCall(callableOptions, async request => {
+  assertAppCheckIfEnabled(request);
+  if (!request.auth) throw new HttpsError('unauthenticated', 'Please sign in first.');
+  const partner = await requirePortalPartner(request.auth);
+  const parsed = z.object({ available: z.boolean() }).strict().safeParse(request.data);
+  if (!parsed.success) throw new HttpsError('invalid-argument', 'A boolean availability is required.');
+  await deliveryPortalDb.collection('deliveryPartners').doc(partner.portalPartnerId).update({
+    availability: parsed.data.available ? 'available' : 'offline',
+    updatedAt: FieldValue.serverTimestamp()
+  });
+  return { available: parsed.data.available };
 });
