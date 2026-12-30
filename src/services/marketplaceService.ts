@@ -19,21 +19,18 @@ import {
 } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import {
-  deleteObject,
-  getDownloadURL,
-  ref,
-  uploadBytes,
-  uploadBytesResumable,
-} from 'firebase/storage';
-import {
   auth,
   db,
   formatFirestoreUserError,
   functions,
   handleFirestoreError,
   OperationType,
-  storage,
 } from '../lib/firebase';
+import {
+  deleteCloudinaryImage,
+  uploadImageToCloudinary,
+  type CloudinaryUploadPurpose,
+} from './cloudinaryService';
 import { DEFAULT_CATEGORIES } from '../constants/categories';
 import { AGRIMART_IMAGES } from '../constants/assets';
 import type {
@@ -53,6 +50,7 @@ import type {
   PaymentRecord,
   PayoutRecord,
   Product,
+  ProductImageAsset,
   Review,
   SellerOrder,
   ShipmentRecord,
@@ -76,57 +74,66 @@ function stripUndefined<T extends Record<string, unknown>>(obj: T): T {
   return out as T;
 }
 
+function sanitizeImageAssets(assets?: ProductImageAsset[]): ProductImageAsset[] | undefined {
+  if (!assets || assets.length === 0) return undefined;
+  const cleaned = assets
+    .filter(
+      (a): a is ProductImageAsset =>
+        Boolean(a) &&
+        typeof a.secure_url === 'string' &&
+        a.secure_url.startsWith('https://') &&
+        a.secure_url.length <= 600 &&
+        typeof a.public_id === 'string' &&
+        a.public_id.length >= 3 &&
+        a.public_id.length <= 260
+    )
+    .slice(0, 8)
+    .map((a) => ({
+      secure_url: a.secure_url.trim(),
+      public_id: a.public_id.trim(),
+    }));
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
 export async function uploadFileToStorage(
   folder: 'products' | 'verifications',
-  ownerId: string,
+  _ownerId: string,
   file: File
 ): Promise<string> {
-  const safeName = `${Date.now()}_${file.name.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
-  const storageRef = ref(storage, `${folder}/${ownerId}/${safeName}`);
-  await uploadBytes(storageRef, file, { contentType: file.type });
-  return getDownloadURL(storageRef);
+  const purpose: CloudinaryUploadPurpose = folder === 'verifications' ? 'verification' : 'product';
+  const asset = await uploadImageToCloudinary(file, { purpose });
+  return asset.secure_url;
+}
+
+export async function uploadProductImageAssetWithProgress(
+  file: File,
+  onProgress?: (percent: number) => void
+): Promise<ProductImageAsset> {
+  return uploadImageToCloudinary(file, {
+    purpose: 'product',
+    onProgress,
+  });
 }
 
 export async function uploadProductImageWithProgress(
-  ownerId: string,
+  _ownerId: string,
   file: File,
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  purpose: CloudinaryUploadPurpose = 'review'
 ): Promise<string> {
-  const rand = Math.random().toString(36).slice(2, 6);
-  const safeName = `${Date.now()}_${rand}_${file.name.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
-  const storageRef = ref(storage, `products/${ownerId}/${safeName}`);
-  const task = uploadBytesResumable(storageRef, file, {
-    contentType: file.type || 'image/jpeg',
+  const asset = await uploadImageToCloudinary(file, {
+    purpose,
+    onProgress,
   });
-  return new Promise<string>((resolve, reject) => {
-    task.on(
-      'state_changed',
-      (snapshot) => {
-        if (onProgress && snapshot.totalBytes > 0) {
-          onProgress(Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100));
-        }
-      },
-      (err) => reject(err),
-      async () => {
-        try {
-          const url = await getDownloadURL(task.snapshot.ref);
-          resolve(url);
-        } catch (err) {
-          reject(err);
-        }
-      }
-    );
-  });
+  return asset.secure_url;
 }
 
-export async function deleteProductImageByUrl(url: string): Promise<void> {
-  if (!url || !url.includes('firebasestorage.googleapis.com')) return;
-  try {
-    const storageRef = ref(storage, url);
-    await deleteObject(storageRef);
-  } catch {
-    // Best-effort cleanup; ignore missing or external assets
-  }
+export async function deleteProductImageAsset(publicId: string): Promise<void> {
+  await deleteCloudinaryImage(publicId);
+}
+
+export async function deleteProductImageByUrl(_url: string): Promise<void> {
+  // Legacy Firebase Storage URL cleanup is no longer performed; use deleteProductImageAsset(publicId) for Cloudinary assets.
 }
 
 // ------------------------------------------------------------------
@@ -616,6 +623,7 @@ export async function createProduct(
         categoryId: data.categoryId.slice(0, 80),
         categoryName: data.categoryName.slice(0, 80),
         images: data.images.slice(0, 8),
+        imageAssets: sanitizeImageAssets(data.imageAssets),
         price: cleanPrice,
         mrp: cleanMrp,
         discountPercent: computedDiscount,
@@ -661,6 +669,7 @@ export async function updateProduct(
       | 'categoryId'
       | 'categoryName'
       | 'images'
+      | 'imageAssets'
       | 'price'
       | 'mrp'
       | 'discountPercent'
@@ -681,6 +690,8 @@ export async function updateProduct(
     >
   >
 ): Promise<void> {
+  const sanitizedAssets =
+    patch.imageAssets !== undefined ? sanitizeImageAssets(patch.imageAssets) || [] : undefined;
   const sanitized = stripUndefined({
     ...patch,
     ...(patch.storeName !== undefined ? { storeName: patch.storeName.trim().slice(0, 120) } : {}),
@@ -688,6 +699,7 @@ export async function updateProduct(
     ...(patch.name !== undefined ? { name: patch.name.trim().slice(0, 140) } : {}),
     ...(patch.description !== undefined ? { description: patch.description.trim().slice(0, 1500) } : {}),
     ...(patch.images !== undefined ? { images: patch.images.slice(0, 8) } : {}),
+    ...(sanitizedAssets !== undefined ? { imageAssets: sanitizedAssets } : {}),
     ...(patch.village !== undefined ? { village: patch.village.trim().slice(0, 120) } : {}),
     ...(patch.pickupAddress !== undefined ? { pickupAddress: patch.pickupAddress.trim().slice(0, 300) } : {}),
     ...(patch.harvestDate !== undefined ? { harvestDate: patch.harvestDate.slice(0, 30) } : {}),

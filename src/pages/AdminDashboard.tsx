@@ -49,6 +49,7 @@ import {
   adminUpdateUserRoleOrStatus,
   archiveProduct,
   deleteProduct,
+  deleteProductImageAsset,
   fetchAdminCollection,
   seedStarterCatalog,
   subscribeFarmerProfilesForAdmin,
@@ -1849,7 +1850,14 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
           const target = pendingProductDelete;
           setActionBusy(true);
           void deleteProduct(target.id)
-            .then(() => Promise.all([loadAll(), refreshCatalog()]))
+            .then(() => {
+              if (target.imageAssets?.length) {
+                void Promise.all(
+                  target.imageAssets.map((asset) => deleteProductImageAsset(asset.public_id))
+                );
+              }
+              return Promise.all([loadAll(), refreshCatalog()]);
+            })
             .then(() => {
               pushToast(`Deleted "${target.name}".`, 'info');
               setPendingProductDelete(null);

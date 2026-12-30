@@ -25,23 +25,26 @@ import {
 } from '../../constants/indiaLocations';
 import {
   createProduct,
-  deleteProductImageByUrl,
+  deleteProductImageAsset,
   updateProduct,
-  uploadProductImageWithProgress,
+  uploadProductImageAssetWithProgress,
 } from '../../services/marketplaceService';
+import {
+  CLOUDINARY_MAX_PRODUCT_IMAGES,
+  validateCloudinaryFile,
+} from '../../services/cloudinaryService';
 import {
   computeDiscountPercent,
   type Category,
   type FarmerProfile,
   type FarmingMethod,
   type Product,
+  type ProductImageAsset,
   type ProductStatus,
   type Store,
 } from '../../types';
 
-const MAX_IMAGES = 8;
-const MAX_FILE_BYTES = 5 * 1024 * 1024;
-const ALLOWED_MIME = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
+const MAX_IMAGES = CLOUDINARY_MAX_PRODUCT_IMAGES;
 
 interface ImageSlot {
   id: string;
@@ -49,8 +52,10 @@ interface ImageSlot {
   source: 'remote' | 'file';
   file?: File;
   remoteUrl?: string;
+  publicId?: string;
   progress?: number;
   uploading?: boolean;
+  error?: string;
 }
 
 interface ProductFormSectionProps {
@@ -135,15 +140,22 @@ export function ProductFormSection({
   );
   const [status, setStatus] = useState<ProductStatus>(editingProduct?.status || 'active');
 
-  const [imageSlots, setImageSlots] = useState<ImageSlot[]>(() =>
-    (editingProduct?.images || []).map((url, idx) => ({
+  const [imageSlots, setImageSlots] = useState<ImageSlot[]>(() => {
+    const assetsByUrl = new Map<string, string>();
+    (editingProduct?.imageAssets || []).forEach((asset) => {
+      if (asset.secure_url && asset.public_id) {
+        assetsByUrl.set(asset.secure_url, asset.public_id);
+      }
+    });
+    return (editingProduct?.images || []).map((url, idx) => ({
       id: `remote_${idx}_${Date.now()}`,
       previewUrl: url,
       source: 'remote' as const,
       remoteUrl: url,
-    }))
-  );
-  const [removedRemoteUrls, setRemovedRemoteUrls] = useState<string[]>([]);
+      publicId: assetsByUrl.get(url),
+    }));
+  });
+  const [removedAssets, setRemovedAssets] = useState<ProductImageAsset[]>([]);
   const [urlInput, setUrlInput] = useState('');
   const [dragging, setDragging] = useState(false);
   const [replaceSlotId, setReplaceSlotId] = useState<string | null>(null);
@@ -184,15 +196,8 @@ export function ProductFormSection({
 
   const availableDistricts = useMemo(() => getDistrictsForState(stateVal), [stateVal]);
 
-  const validateSingleFile = (file: File): string | null => {
-    if (!ALLOWED_MIME.has(file.type)) {
-      return `"${file.name}" must be a JPG, PNG, or WebP image.`;
-    }
-    if (file.size > MAX_FILE_BYTES) {
-      return `"${file.name}" exceeds the 5 MB limit.`;
-    }
-    return null;
-  };
+  const validateSingleFile = (file: File): string | null =>
+    validateCloudinaryFile(file, 'product');
 
   const addFiles = (files: FileList | File[]) => {
     const incoming = Array.from(files);
@@ -261,8 +266,11 @@ export function ProductFormSection({
     setImageSlots((prev) =>
       prev.map((slot) => {
         if (slot.id !== replaceSlotId) return slot;
-        if (slot.source === 'remote' && slot.remoteUrl) {
-          setRemovedRemoteUrls((old) => [...old, slot.remoteUrl!]);
+        if (slot.source === 'remote' && slot.remoteUrl && slot.publicId) {
+          setRemovedAssets((old) => [
+            ...old,
+            { secure_url: slot.remoteUrl!, public_id: slot.publicId! },
+          ]);
         }
         return {
           id: `file_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -278,8 +286,11 @@ export function ProductFormSection({
 
   const handleRemoveImage = (slotId: string) => {
     const target = imageSlots.find((s) => s.id === slotId);
-    if (target?.source === 'remote' && target.remoteUrl) {
-      setRemovedRemoteUrls((prev) => [...prev, target.remoteUrl!]);
+    if (target?.source === 'remote' && target.remoteUrl && target.publicId) {
+      setRemovedAssets((prev) => [
+        ...prev,
+        { secure_url: target.remoteUrl!, public_id: target.publicId! },
+      ]);
     }
     setImageSlots((prev) => prev.filter((s) => s.id !== slotId));
   };
@@ -383,28 +394,54 @@ export function ProductFormSection({
       let uploadedDone = 0;
 
       const finalImages: string[] = [];
+      const finalAssets: ProductImageAsset[] = [];
       for (const slot of imageSlots) {
         if (slot.source === 'remote' && slot.remoteUrl) {
           finalImages.push(slot.remoteUrl);
+          if (slot.publicId) {
+            finalAssets.push({ secure_url: slot.remoteUrl, public_id: slot.publicId });
+          }
         } else if (slot.source === 'file' && slot.file) {
           uploadedDone += 1;
           setUploadStatusText(`Uploading image ${uploadedDone} of ${pendingCount}...`);
           setImageSlots((prev) =>
-            prev.map((s) => (s.id === slot.id ? { ...s, uploading: true, progress: 5 } : s))
-          );
-          const url = await uploadProductImageWithProgress(sellerId, slot.file, (pct) => {
-            setImageSlots((prev) =>
-              prev.map((s) => (s.id === slot.id ? { ...s, progress: pct } : s))
-            );
-          });
-          setImageSlots((prev) =>
             prev.map((s) =>
-              s.id === slot.id
-                ? { ...s, source: 'remote', remoteUrl: url, uploading: false, progress: 100 }
-                : s
+              s.id === slot.id ? { ...s, uploading: true, progress: 5, error: undefined } : s
             )
           );
-          finalImages.push(url);
+          try {
+            const asset = await uploadProductImageAssetWithProgress(slot.file, (pct) => {
+              setImageSlots((prev) =>
+                prev.map((s) => (s.id === slot.id ? { ...s, progress: pct } : s))
+              );
+            });
+            setImageSlots((prev) =>
+              prev.map((s) =>
+                s.id === slot.id
+                  ? {
+                      ...s,
+                      source: 'remote',
+                      remoteUrl: asset.secure_url,
+                      publicId: asset.public_id,
+                      uploading: false,
+                      progress: 100,
+                      error: undefined,
+                    }
+                  : s
+              )
+            );
+            finalImages.push(asset.secure_url);
+            finalAssets.push(asset);
+          } catch (uploadErr) {
+            const uploadMsg =
+              uploadErr instanceof Error ? uploadErr.message : `Failed to upload "${slot.file.name}".`;
+            setImageSlots((prev) =>
+              prev.map((s) =>
+                s.id === slot.id ? { ...s, uploading: false, progress: 0, error: uploadMsg } : s
+              )
+            );
+            throw new Error(uploadMsg);
+          }
         }
       }
 
@@ -438,6 +475,7 @@ export function ProductFormSection({
         categoryId: selectedCategory.categoryId,
         categoryName: selectedCategory.label,
         images: finalImages.slice(0, MAX_IMAGES),
+        imageAssets: finalAssets.slice(0, MAX_IMAGES),
         price: cleanPrice,
         mrp: cleanMarketPrice,
         discountPercent: computeDiscountPercent(cleanPrice, cleanMarketPrice),
@@ -462,8 +500,11 @@ export function ProductFormSection({
           ...payload,
           storeName: effectiveStoreName,
         });
-        if (removedRemoteUrls.length > 0) {
-          void Promise.all(removedRemoteUrls.map((u) => deleteProductImageByUrl(u)));
+        if (removedAssets.length > 0) {
+          void Promise.all(
+            removedAssets.map((asset) => deleteProductImageAsset(asset.public_id))
+          );
+          setRemovedAssets([]);
         }
         onSaved(editingProduct.id, 'updated', payload.name);
       } else {
@@ -1065,7 +1106,7 @@ export function ProductFormSection({
                 Click to upload or drag and drop photos
               </p>
               <p className="text-[11px] text-charcoal-500 mt-1">
-                Multiple JPG, PNG, or WebP images · max 5 MB each · stored on Firebase Storage
+                Multiple JPG, PNG, or WebP images · max 5 MB each · up to 8 images · stored securely on Cloudinary
               </p>
               <input
                 ref={addFilesInputRef}
@@ -1136,6 +1177,13 @@ export function ProductFormSection({
                       <div className="absolute inset-0 bg-forest-950/65 flex flex-col items-center justify-center text-white text-[11px] font-semibold gap-1.5">
                         <Loader2 className="w-4 h-4 animate-spin" />
                         <span className="tabular-nums">{slot.progress || 0}%</span>
+                      </div>
+                    )}
+
+                    {slot.error && !slot.uploading && (
+                      <div className="absolute inset-0 bg-red-950/80 flex flex-col items-center justify-center p-2 text-center text-white text-[10px] font-medium gap-1">
+                        <AlertCircle className="w-4 h-4 text-red-200 shrink-0" />
+                        <span className="line-clamp-3">{slot.error}</span>
                       </div>
                     )}
 

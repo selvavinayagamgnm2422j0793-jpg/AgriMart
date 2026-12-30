@@ -104,6 +104,11 @@ export function computeDiscountPercent(price: number, marketPrice?: number): num
   return Math.min(100, Math.round(((marketPrice - price) / marketPrice) * 100));
 }
 
+export interface ProductImageAsset {
+  secure_url: string;
+  public_id: string;
+}
+
 export interface Product {
   id: string;
   sellerId: string;
@@ -115,6 +120,7 @@ export interface Product {
   categoryId: string;
   categoryName: string;
   images: string[];
+  imageAssets?: ProductImageAsset[];
   price: number;
   mrp?: number;
   discountPercent?: number;

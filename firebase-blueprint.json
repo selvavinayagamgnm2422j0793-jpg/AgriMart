@@ -102,6 +102,7 @@
         "categoryId": { "type": "string", "maxLength": 80 },
         "categoryName": { "type": "string", "maxLength": 80 },
         "images": { "type": "array" },
+        "imageAssets": { "type": "array" },
         "price": { "type": "number" },
         "mrp": { "type": "number" },
         "discountPercent": { "type": "number" },

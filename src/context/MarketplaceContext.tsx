@@ -32,6 +32,7 @@ export interface ServerConfigStatus {
   razorpayKeyId: string | null;
   razorpayMode: 'test' | 'live';
   geminiConfigured: boolean;
+  cloudinaryConfigured?: boolean;
 }
 
 interface MarketplaceContextValue {

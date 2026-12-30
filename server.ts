@@ -13,6 +13,12 @@ import {
   isServiceAccountConfigured,
   wasUidDeletedByAdmin,
 } from './serverAdminDelete.ts';
+import {
+  CloudinaryHttpError,
+  createSignedCloudinaryUpload,
+  deleteCloudinaryAsset,
+  isCloudinaryConfigured,
+} from './api/_cloudinary.ts';
 
 dotenv.config();
 
@@ -138,6 +144,7 @@ app.get('/api/config/status', (_req: Request, res: Response) => {
     razorpayMode: RAZORPAY_KEY_ID.startsWith('rzp_live_') ? 'live' : 'test',
     geminiConfigured: Boolean(ai),
     adminDeleteBackendConfigured: isServiceAccountConfigured(),
+    cloudinaryConfigured: isCloudinaryConfigured(),
   });
 });
 
@@ -534,6 +541,40 @@ app.post('/api/auth/check-deleted', async (req: Request, res: Response) => {
   }
   const result = await wasUidDeletedByAdmin(verifiedUser.uid);
   res.status(200).json(result);
+});
+
+// Authenticated Cloudinary signed direct-upload endpoint (mirrors Vercel /api/cloudinary/sign-upload)
+app.post('/api/cloudinary/sign-upload', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  try {
+    const signedPayload = await createSignedCloudinaryUpload(req.headers.authorization, req.body);
+    res.status(200).json(signedPayload);
+  } catch (err) {
+    if (err instanceof CloudinaryHttpError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    console.error('[cloudinary/sign-upload] Unexpected error:', err instanceof Error ? err.message : 'unknown');
+    res.status(500).json({ error: 'Could not prepare image upload right now. Please try again.' });
+  }
+});
+
+// Authenticated ownership-verified Cloudinary deletion endpoint (mirrors Vercel /api/cloudinary/delete)
+app.post('/api/cloudinary/delete', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  try {
+    const result = await deleteCloudinaryAsset(req.headers.authorization, req.body);
+    res.status(200).json(result);
+  } catch (err) {
+    if (err instanceof CloudinaryHttpError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    console.error('[cloudinary/delete] Unexpected error:', err instanceof Error ? err.message : 'unknown');
+    res.status(500).json({ error: 'Could not delete image right now. Please try again.' });
+  }
 });
 
 async function startServer() {

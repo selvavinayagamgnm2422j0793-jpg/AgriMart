@@ -198,7 +198,7 @@ service cloud.firestore {
         ]) &&
         d.keys().hasOnly([
           'sellerId', 'storeId', 'storeName', 'farmerName', 'name', 'description',
-          'categoryId', 'categoryName', 'images', 'price', 'mrp', 'discountPercent',
+          'categoryId', 'categoryName', 'images', 'imageAssets', 'price', 'mrp', 'discountPercent',
           'unit', 'stock', 'minOrderQty', 'maxOrderQty', 'harvestDate', 'expiryDate',
           'farmingMethod', 'organic', 'state', 'district', 'village', 'pickupAddress',
           'deliveryAvailable', 'status', 'rating', 'reviewCount', 'soldCount',
@@ -213,6 +213,7 @@ service cloud.firestore {
         isValidStr(d.categoryId, 1, 80) &&
         isValidStr(d.categoryName, 2, 80) &&
         isValidStringList(d, 'images', 8) &&
+        (!('imageAssets' in d) || (isValidMapList(d, 'imageAssets', 8) && (d.imageAssets.size() == 0 || (d.imageAssets[0].keys().hasAll(['secure_url', 'public_id']) && d.imageAssets[0].keys().hasOnly(['secure_url', 'public_id']) && isValidStr(d.imageAssets[0].secure_url, 8, 600) && isValidStr(d.imageAssets[0].public_id, 3, 260))))) &&
         isPosNum(d.price) && d.price <= 500000 &&
         (!('mrp' in d) || (isNonNegNum(d.mrp) && d.mrp <= 500000)) &&
         (!('discountPercent' in d) || (isNonNegNum(d.discountPercent) && d.discountPercent <= 100)) &&
@@ -807,7 +808,7 @@ service cloud.firestore {
           incoming().updatedAt == request.time &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'storeName', 'farmerName', 'name', 'description', 'categoryId',
-            'categoryName', 'images', 'price', 'mrp', 'discountPercent',
+            'categoryName', 'images', 'imageAssets', 'price', 'mrp', 'discountPercent',
             'unit', 'stock', 'minOrderQty', 'maxOrderQty', 'harvestDate',
             'expiryDate', 'farmingMethod', 'organic', 'state', 'district',
             'village', 'pickupAddress', 'deliveryAvailable', 'status', 'updatedAt'
