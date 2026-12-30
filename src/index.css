@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
@@ -49,6 +50,12 @@
     -webkit-font-smoothing: antialiased;
   }
 
+  html.dark {
+    color-scheme: dark;
+    color: #e9f2eb;
+    background-color: #0b1610;
+  }
+
   h1, h2, h3, h4 {
     font-family: var(--font-display);
     text-wrap: balance;
@@ -57,6 +64,140 @@
   button, a, select, input, textarea {
     outline-color: var(--color-leaf-500);
   }
+}
+
+/* Global accessible dark theme surface tokens across all dashboards & storefront */
+html.dark body {
+  background-color: #0b1610;
+  color: #e9f2eb;
+}
+
+html.dark .bg-white {
+  background-color: #13241b;
+  color: #e9f2eb;
+}
+
+html.dark .bg-earth-50,
+html.dark .bg-earth-50\/70,
+html.dark .bg-earth-100 {
+  background-color: #0e1c14;
+}
+
+html.dark .bg-canvas-50,
+html.dark .bg-canvas-50\/40 {
+  background-color: #102017;
+}
+
+html.dark .bg-fresh-50,
+html.dark .bg-fresh-50\/70,
+html.dark .bg-fresh-50\/50,
+html.dark .bg-fresh-50\/40 {
+  background-color: #183024;
+}
+
+html.dark .bg-mint-100,
+html.dark .bg-fresh-100 {
+  background-color: #1e3b2c;
+}
+
+html.dark .border-border-hairline,
+html.dark .border-earth-200,
+html.dark .border-mint-200 {
+  border-color: #274434;
+}
+
+html.dark .text-charcoal-900 {
+  color: #edf5ef;
+}
+
+html.dark .text-charcoal-700 {
+  color: #c8d9cd;
+}
+
+html.dark .text-charcoal-500 {
+  color: #9cb2a2;
+}
+
+html.dark .text-forest-900 {
+  color: #b7e2a8;
+}
+
+html.dark .text-fresh-600,
+html.dark .text-leaf-700 {
+  color: #95bf79;
+}
+
+html.dark .bg-forest-900,
+html.dark .bg-forest-950,
+html.dark .bg-forest-800 {
+  color: #ffffff;
+}
+
+html.dark .bg-forest-900 .text-white,
+html.dark .bg-forest-950 .text-white,
+html.dark .bg-forest-800 .text-white,
+html.dark .bg-forest-900 .text-forest-900 {
+  color: #ffffff;
+}
+
+html.dark .bg-forest-900 .bg-white {
+  background-color: #1c3a2b;
+  color: #f1f8f3;
+}
+
+html.dark input,
+html.dark select,
+html.dark textarea {
+  background-color: #0e1c14;
+  color: #edf5ef;
+  border-color: #2e4e3c;
+}
+
+html.dark input::placeholder,
+html.dark textarea::placeholder {
+  color: #7d9685;
+}
+
+html.dark input:disabled,
+html.dark select:disabled,
+html.dark textarea:disabled {
+  background-color: #16291f;
+  color: #8aa392;
+}
+
+html.dark table thead {
+  color: #9cb2a2;
+}
+
+html.dark tr:hover {
+  background-color: rgba(120, 168, 90, 0.08);
+}
+
+html.dark .hover\:bg-earth-50:hover,
+html.dark .hover\:bg-canvas-50:hover,
+html.dark .hover\:bg-fresh-50:hover,
+html.dark .hover\:bg-fresh-50\/50:hover {
+  background-color: #1d382a;
+}
+
+/* Keep navbar search box high-contrast white/readable in dark mode */
+html.dark header form .bg-white {
+  background-color: #12241b;
+  border-color: #365a46;
+}
+
+/* Subtle 3D press effect for buttons */
+.btn-press {
+  box-shadow: 0 2px 0 rgba(15, 52, 34, 0.22);
+  transition: transform 120ms ease, box-shadow 120ms ease, background-color 150ms ease;
+}
+.btn-press:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 3px 0 rgba(15, 52, 34, 0.22);
+}
+.btn-press:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: 0 1px 0 rgba(15, 52, 34, 0.2);
 }
 
 .tabular-nums {

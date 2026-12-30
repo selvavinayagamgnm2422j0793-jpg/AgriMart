@@ -4,7 +4,7 @@ export type UserRole = 'customer' | 'farmer' | 'delivery' | 'admin';
 
 export type VerificationStatus = 'pending' | 'approved' | 'rejected' | 'suspended';
 
-export type ProductStatus = 'active' | 'draft' | 'inactive';
+export type ProductStatus = 'active' | 'draft' | 'inactive' | 'archived';
 
 export type PaymentStatus = 'pending' | 'paid' | 'failed' | 'refunded';
 
@@ -221,6 +221,9 @@ export interface Order {
   integrationLastError?: string;
   sellerOrderIds: string[];
   itemCount: number;
+  cancellationReason?: string;
+  refundStatus?: 'none' | 'initiated' | 'pending' | 'refunded' | 'failed';
+  refundId?: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -431,9 +434,30 @@ export interface Review {
   productId: string;
   customerId: string;
   customerName: string;
+  orderId?: string;
+  sellerOrderId?: string;
   rating: number;
   comment: string;
+  images?: string[];
   verifiedPurchase: boolean;
+  createdAt?: Timestamp | null;
+}
+
+export interface FarmerMessage {
+  id: string;
+  threadId: string;
+  customerId: string;
+  customerName: string;
+  farmerId: string;
+  farmerName: string;
+  productId?: string;
+  productName?: string;
+  orderId?: string;
+  senderId: string;
+  senderRole: 'customer' | 'farmer';
+  text: string;
+  readByCustomer: boolean;
+  readByFarmer: boolean;
   createdAt?: Timestamp | null;
 }
 
@@ -468,12 +492,16 @@ export interface NotificationItem {
 
 export interface SupportTicket {
   id: string;
+  ticketCode?: string;
+  category?: 'farmer' | 'order' | 'payment' | 'delivery' | 'general';
+  orderId?: string;
   userId: string;
   userName: string;
   subject: string;
   message: string;
-  status: 'open' | 'in_progress' | 'resolved';
+  status: 'open' | 'in_progress' | 'resolved' | 'closed';
   adminReply?: string;
+  routedTo?: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }

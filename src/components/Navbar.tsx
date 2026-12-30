@@ -1,23 +1,32 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { motion } from 'framer-motion';
 import {
+  ArrowLeft,
   ChevronDown,
+  Globe,
   Heart,
+  Home,
   LogOut,
   MapPin,
   Menu,
   MessageSquare,
+  Moon,
   Search,
   ShoppingCart,
   Store,
+  Sun,
   User,
   X,
 } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
 import { INDIAN_STATES } from '../constants/indiaLocations';
 import { useAuth } from '../context/AuthContext';
 import { useMarketplace } from '../context/MarketplaceContext';
+import { useTheme } from '../context/ThemeContext';
+import { setAppLanguage } from '../i18n';
 import type { AppRoute } from '../types';
 import { BrandLogo } from './BrandLogo';
+import { ConfirmDialog } from './ConfirmDialog';
 import { NotificationBell } from './NotificationBell';
 
 interface NavbarProps {
@@ -26,6 +35,8 @@ interface NavbarProps {
 }
 
 export function Navbar({ route, navigate }: NavbarProps) {
+  const { t, i18n } = useTranslation();
+  const { theme, toggleTheme } = useTheme();
   const { firebaseUser, profile, role, isAdmin, logout } = useAuth();
   const {
     categories,
@@ -40,12 +51,21 @@ export function Navbar({ route, navigate }: NavbarProps) {
   } = useMarketplace();
 
   const [searchText, setSearchText] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [promoDismissed, setPromoDismissed] = useState(false);
   const [cartBump, setCartBump] = useState(0);
   const prevCartCount = useRef(cartCount);
+
+  const currentLang = i18n.language === 'ta' ? 'ta' : 'en';
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearch(searchText), 180);
+    return () => window.clearTimeout(timer);
+  }, [searchText]);
 
   useEffect(() => {
     if (cartCount > prevCartCount.current) {
@@ -60,28 +80,44 @@ export function Navbar({ route, navigate }: NavbarProps) {
   );
 
   const suggestions = useMemo(() => {
-    const q = searchText.trim().toLowerCase();
+    const q = debouncedSearch.trim().toLowerCase();
     if (!q) return [];
     const prodHits = products
       .filter(
         (p) =>
           p.name.toLowerCase().includes(q) ||
           p.storeName.toLowerCase().includes(q) ||
-          p.categoryName.toLowerCase().includes(q)
+          (p.farmerName || '').toLowerCase().includes(q) ||
+          p.categoryName.toLowerCase().includes(q) ||
+          p.district.toLowerCase().includes(q) ||
+          p.state.toLowerCase().includes(q)
       )
-      .slice(0, 5)
-      .map((p) => ({ type: 'product' as const, id: p.id, label: p.name, sub: `${p.storeName} · ₹${p.price}/${p.unit}` }));
+      .slice(0, 6)
+      .map((p) => ({
+        type: 'product' as const,
+        id: p.id,
+        label: p.name,
+        sub: `${p.storeName} · ${p.district} · ₹${p.price}/${p.unit}`,
+      }));
     const catHits = categories
       .filter((c) => c.active && c.name.toLowerCase().includes(q))
       .slice(0, 2)
       .map((c) => ({ type: 'category' as const, id: c.id, label: c.name, sub: 'Category' }));
     return [...catHits, ...prodHits];
-  }, [searchText, products, categories]);
+  }, [debouncedSearch, products, categories]);
 
   const submitSearch = (e: FormEvent) => {
     e.preventDefault();
     setSearchFocused(false);
     navigate({ page: 'catalog', query: searchText.trim() });
+  };
+
+  const handleSafeBack = () => {
+    if (window.history.length > 1) {
+      window.history.back();
+    } else {
+      navigate({ page: 'home' });
+    }
   };
 
   const openDashboard = () => {
@@ -115,8 +151,8 @@ export function Navbar({ route, navigate }: NavbarProps) {
       )}
 
       {/* Main Forest Green Header Row */}
-      <div className="max-w-[1400px] mx-auto px-4 lg:px-6 h-16 flex items-center gap-4 lg:gap-6">
-        <div className="flex items-center gap-2 shrink-0">
+      <div className="max-w-[1440px] mx-auto px-3 lg:px-6 h-16 flex items-center gap-2 sm:gap-3 lg:gap-4">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
@@ -125,11 +161,34 @@ export function Navbar({ route, navigate }: NavbarProps) {
           >
             {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
           </button>
+
+          {route.page !== 'home' && (
+            <button
+              type="button"
+              onClick={handleSafeBack}
+              aria-label={t('back')}
+              title={t('back')}
+              className="btn-press hidden sm:inline-flex items-center justify-center w-9 h-9 rounded-lg hover:bg-forest-800 text-mint-100 cursor-pointer"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+          )}
+
           <BrandLogo light onClick={() => navigate({ page: 'home' })} />
+
+          <button
+            type="button"
+            onClick={() => navigate({ page: 'home' })}
+            aria-label={t('home')}
+            className="hidden xl:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-mint-100 hover:bg-forest-800 cursor-pointer"
+          >
+            <Home className="w-3.5 h-3.5" />
+            {t('home')}
+          </button>
         </div>
 
         {/* Location Selector */}
-        <div className="hidden xl:flex items-center gap-1.5 text-xs shrink-0 border-l border-white/15 pl-4">
+        <div className="hidden 2xl:flex items-center gap-1.5 text-xs shrink-0 border-l border-white/15 pl-3">
           <MapPin className="w-4 h-4 text-harvest-400 shrink-0" />
           <label className="sr-only" htmlFor="delivery-state-select">
             Delivery State
@@ -138,7 +197,7 @@ export function Navbar({ route, navigate }: NavbarProps) {
             id="delivery-state-select"
             value={selectedState}
             onChange={(e) => setSelectedState(e.target.value)}
-            className="bg-forest-900 font-semibold text-white cursor-pointer focus:outline-none max-w-[130px] truncate"
+            className="bg-forest-900 font-semibold text-white cursor-pointer focus:outline-none max-w-[120px] truncate"
           >
             <option value="All India">All India</option>
             {INDIAN_STATES.map((st) => (
@@ -149,22 +208,35 @@ export function Navbar({ route, navigate }: NavbarProps) {
           </select>
         </div>
 
-        {/* Search Bar with live suggestions */}
-        <form onSubmit={submitSearch} className="relative flex-1 max-w-2xl hidden md:block">
+        {/* Search Bar with debounced live suggestions & clear button */}
+        <form onSubmit={submitSearch} className="relative flex-1 max-w-xl hidden md:block">
           <div className="flex items-center h-10 rounded-xl border border-white/20 bg-white focus-within:ring-2 focus-within:ring-leaf-400 transition-shadow overflow-hidden">
             <input
-              type="search"
+              type="text"
               value={searchText}
               onFocus={() => setSearchFocused(true)}
               onBlur={() => window.setTimeout(() => setSearchFocused(false), 180)}
               onChange={(e) => setSearchText(e.target.value)}
-              placeholder="Search vegetables, rice, millets, spices, or farmer stores..."
-              className="flex-1 px-4 bg-transparent text-sm text-charcoal-900 placeholder:text-charcoal-500 focus:outline-none"
+              placeholder={t('searchPlaceholder')}
+              className="flex-1 px-3.5 bg-transparent text-sm text-charcoal-900 placeholder:text-charcoal-500 focus:outline-none"
             />
+            {searchText && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchText('');
+                  setDebouncedSearch('');
+                }}
+                aria-label="Clear search"
+                className="px-2 text-charcoal-400 hover:text-charcoal-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
             <button
               type="submit"
-              className="h-full px-4 bg-harvest-500 text-white hover:bg-harvest-600 transition-colors cursor-pointer flex items-center justify-center shrink-0"
-              aria-label="Search products"
+              className="h-full px-3.5 bg-harvest-500 text-white hover:bg-harvest-600 transition-colors cursor-pointer flex items-center justify-center shrink-0"
+              aria-label={t('search')}
             >
               <Search className="w-4 h-4" />
             </button>
@@ -192,11 +264,38 @@ export function Navbar({ route, navigate }: NavbarProps) {
         </form>
 
         {/* Right Actions */}
-        <div className="flex items-center gap-1.5 sm:gap-2 ml-auto shrink-0">
+        <div className="flex items-center gap-1 sm:gap-1.5 ml-auto shrink-0">
+          {/* Language Switcher */}
+          <button
+            type="button"
+            onClick={() => setAppLanguage(currentLang === 'en' ? 'ta' : 'en')}
+            title="Switch Language / மொழி மாற்றுக"
+            aria-label="Toggle language"
+            className="btn-press inline-flex items-center gap-1 h-9 px-2.5 rounded-lg hover:bg-forest-800 text-xs font-semibold text-mint-100 border border-white/15 cursor-pointer whitespace-nowrap"
+          >
+            <Globe className="w-3.5 h-3.5 text-leaf-400" />
+            <span>{currentLang === 'en' ? 'தமிழ்' : 'EN'}</span>
+          </button>
+
+          {/* Dark / Light Mode Toggle */}
+          <button
+            type="button"
+            onClick={toggleTheme}
+            title={theme === 'dark' ? t('lightMode') : t('darkMode')}
+            aria-label={theme === 'dark' ? t('lightMode') : t('darkMode')}
+            className="btn-press w-9 h-9 rounded-lg hover:bg-forest-800 flex items-center justify-center text-mint-100 cursor-pointer"
+          >
+            {theme === 'dark' ? (
+              <Sun className="w-4 h-4 text-harvest-400" />
+            ) : (
+              <Moon className="w-4 h-4 text-mint-100" />
+            )}
+          </button>
+
           <button
             type="button"
             onClick={() => setAssistantOpen(true)}
-            className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold text-mint-100 hover:bg-forest-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-semibold text-mint-100 hover:bg-forest-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <MessageSquare className="w-4 h-4 text-leaf-400" />
             Assistant
@@ -209,12 +308,12 @@ export function Navbar({ route, navigate }: NavbarProps) {
                 ? navigate({ page: 'customer', tab: 'wishlist' })
                 : navigate({ page: 'login' })
             }
-            className="relative w-10 h-10 rounded-lg hover:bg-forest-800 flex items-center justify-center text-white cursor-pointer transition-colors"
-            aria-label={`Wishlist (${wishlist.length})`}
+            className="relative w-9 h-9 rounded-lg hover:bg-forest-800 flex items-center justify-center text-white cursor-pointer transition-colors"
+            aria-label={`${t('wishlist')} (${wishlist.length})`}
           >
-            <Heart className="w-5 h-5" />
+            <Heart className="w-4.5 h-4.5" />
             {wishlist.length > 0 && (
-              <span className="absolute top-1.5 right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-leaf-500 text-forest-950 text-[10px] font-bold flex items-center justify-center tabular-nums">
+              <span className="absolute top-1 right-1 min-w-[16px] h-4 px-1 rounded-full bg-leaf-500 text-forest-950 text-[10px] font-bold flex items-center justify-center tabular-nums">
                 {wishlist.length}
               </span>
             )}
@@ -229,12 +328,12 @@ export function Navbar({ route, navigate }: NavbarProps) {
             initial={cartBump > 0 ? { scale: 1 } : false}
             animate={cartBump > 0 ? { scale: [1, 1.18, 0.96, 1] } : undefined}
             transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
-            className="relative inline-flex items-center gap-1.5 h-10 px-3 rounded-lg hover:bg-forest-800 text-white font-semibold text-sm cursor-pointer whitespace-nowrap shrink-0 transition-colors active:scale-95"
+            className="btn-press relative inline-flex items-center gap-1.5 h-9 px-2.5 rounded-lg hover:bg-forest-800 text-white font-semibold text-xs cursor-pointer whitespace-nowrap shrink-0 transition-colors"
             aria-label={`Open cart (${cartCount} items)`}
           >
-            <ShoppingCart className="w-5 h-5 text-mint-100" />
-            <span className="hidden sm:inline">Cart</span>
-            <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-harvest-500 text-white text-[11px] font-bold flex items-center justify-center tabular-nums">
+            <ShoppingCart className="w-4.5 h-4.5 text-mint-100" />
+            <span className="hidden sm:inline">{t('cart')}</span>
+            <span className="min-w-[18px] h-4.5 px-1 rounded-full bg-harvest-500 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
               {cartCount}
             </span>
           </motion.button>
@@ -244,10 +343,10 @@ export function Navbar({ route, navigate }: NavbarProps) {
               <button
                 type="button"
                 onClick={() => setAccountMenuOpen(!accountMenuOpen)}
-                className="inline-flex items-center gap-1.5 h-10 px-3 rounded-xl bg-forest-800 hover:bg-forest-700 text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 border border-white/15 transition-colors"
+                className="inline-flex items-center gap-1.5 h-9 px-2.5 rounded-xl bg-forest-800 hover:bg-forest-700 text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 border border-white/15 transition-colors"
               >
                 <User className="w-4 h-4 shrink-0 text-mint-100" />
-                <span className="max-w-[96px] truncate hidden sm:inline">
+                <span className="max-w-[84px] truncate hidden sm:inline">
                   {profile?.fullName?.split(' ')[0] || 'Account'}
                 </span>
                 <ChevronDown className="w-3.5 h-3.5 shrink-0" />
@@ -255,10 +354,7 @@ export function Navbar({ route, navigate }: NavbarProps) {
 
               {accountMenuOpen && (
                 <>
-                  <div
-                    className="fixed inset-0 z-40"
-                    onClick={() => setAccountMenuOpen(false)}
-                  />
+                  <div className="fixed inset-0 z-40" onClick={() => setAccountMenuOpen(false)} />
                   <div className="absolute right-0 mt-1.5 w-56 bg-white border border-border-hairline rounded-xl shadow-xl py-2 z-50 text-charcoal-900">
                     <div className="px-4 py-2 border-b border-border-hairline">
                       <p className="text-sm font-semibold text-forest-900 truncate">
@@ -287,12 +383,12 @@ export function Navbar({ route, navigate }: NavbarProps) {
                       type="button"
                       onClick={() => {
                         setAccountMenuOpen(false);
-                        void logout().then(() => navigate({ page: 'login' }, true));
+                        setLogoutConfirmOpen(true);
                       }}
                       className="w-full px-4 py-2 text-left text-sm text-red-700 hover:bg-red-50 flex items-center gap-2 cursor-pointer mt-1 border-t border-border-hairline pt-2"
                     >
                       <LogOut className="w-4 h-4" />
-                      Sign out
+                      {t('logout')}
                     </button>
                   </div>
                 </>
@@ -302,9 +398,9 @@ export function Navbar({ route, navigate }: NavbarProps) {
             <button
               type="button"
               onClick={() => navigate({ page: 'login' })}
-              className="h-10 px-4 rounded-xl bg-harvest-500 text-white hover:bg-harvest-600 text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-all duration-150 active:scale-95"
+              className="btn-press h-9 px-3.5 rounded-xl bg-harvest-500 text-white hover:bg-harvest-600 text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
             >
-              Sign in
+              {t('signIn')}
             </button>
           )}
         </div>
@@ -316,13 +412,13 @@ export function Navbar({ route, navigate }: NavbarProps) {
           className="border-t border-border-hairline bg-earth-50 text-charcoal-900 hidden lg:block"
           aria-label="Product categories"
         >
-          <div className="max-w-[1400px] mx-auto px-6 h-10 flex items-center gap-6 overflow-x-auto no-scrollbar text-xs font-medium text-charcoal-700">
+          <div className="max-w-[1440px] mx-auto px-6 h-10 flex items-center gap-6 overflow-x-auto no-scrollbar text-xs font-medium text-charcoal-700">
             <button
               type="button"
               onClick={() => navigate({ page: 'catalog' })}
               className="font-semibold text-forest-900 hover:text-harvest-600 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              All Products
+              {t('allProducts')}
             </button>
             {activeCategories.map((cat) => (
               <button
@@ -343,7 +439,7 @@ export function Navbar({ route, navigate }: NavbarProps) {
               onClick={() => navigate({ page: 'register', roleType: 'farmer' })}
               className="ml-auto text-harvest-600 font-semibold hover:underline whitespace-nowrap shrink-0 cursor-pointer"
             >
-              Sell on AgriMart
+              Sell on Uzhavan Harvest
             </button>
           </div>
         </nav>
@@ -363,7 +459,7 @@ export function Navbar({ route, navigate }: NavbarProps) {
               type="search"
               value={searchText}
               onChange={(e) => setSearchText(e.target.value)}
-              placeholder="Search products or farms..."
+              placeholder={t('searchPlaceholder')}
               className="flex-1 px-3 py-2 rounded-lg border border-border-hairline text-sm bg-earth-50"
             />
             <button
@@ -379,11 +475,33 @@ export function Navbar({ route, navigate }: NavbarProps) {
               type="button"
               onClick={() => {
                 setMobileMenuOpen(false);
+                navigate({ page: 'home' });
+              }}
+              className="px-3 py-1.5 rounded-lg bg-mint-100 text-forest-900 text-xs font-semibold cursor-pointer"
+            >
+              {t('home')}
+            </button>
+            {route.page !== 'home' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  handleSafeBack();
+                }}
+                className="px-3 py-1.5 rounded-lg bg-earth-100 text-charcoal-900 text-xs font-medium cursor-pointer"
+              >
+                {t('back')}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMenuOpen(false);
                 navigate({ page: 'catalog' });
               }}
               className="px-3 py-1.5 rounded-lg bg-mint-100 text-forest-900 text-xs font-semibold cursor-pointer"
             >
-              All Products
+              {t('allProducts')}
             </button>
             <button
               type="button"
@@ -405,35 +523,40 @@ export function Navbar({ route, navigate }: NavbarProps) {
             >
               Sell as Farmer
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMobileMenuOpen(false);
-                navigate({ page: 'register', roleType: 'delivery' });
-              }}
-              className="px-3 py-1.5 rounded-lg bg-earth-50 text-charcoal-900 text-xs font-medium cursor-pointer"
-            >
-              Deliver with Us
-            </button>
           </div>
 
           <div className="grid grid-cols-2 gap-1.5 pt-2 border-t border-border-hairline">
-            {categories.filter((c) => c.active).map((cat) => (
-              <button
-                key={cat.id}
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  navigate({ page: 'catalog', categoryId: cat.id });
-                }}
-                className="text-left text-xs py-1.5 text-charcoal-700 hover:text-forest-900 truncate cursor-pointer"
-              >
-                {cat.name}
-              </button>
-            ))}
+            {categories
+              .filter((c) => c.active)
+              .map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    navigate({ page: 'catalog', categoryId: cat.id });
+                  }}
+                  className="text-left text-xs py-1.5 text-charcoal-700 hover:text-forest-900 truncate cursor-pointer"
+                >
+                  {cat.name}
+                </button>
+              ))}
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={logoutConfirmOpen}
+        title={t('logout')}
+        description={t('logoutConfirm')}
+        confirmLabel={t('logout')}
+        cancelLabel={t('cancel')}
+        onCancel={() => setLogoutConfirmOpen(false)}
+        onConfirm={() => {
+          setLogoutConfirmOpen(false);
+          void logout().then(() => navigate({ page: 'login' }, true));
+        }}
+      />
     </header>
   );
 }

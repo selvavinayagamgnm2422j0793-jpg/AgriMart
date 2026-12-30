@@ -1,4 +1,5 @@
 import { Heart, Leaf, ShoppingCart, Star } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
 import { useMarketplace } from '../context/MarketplaceContext';
 import { computeDiscountPercent, type Product } from '../types';
 import { TiltCard3D } from './NaturalMotion';
@@ -11,6 +12,7 @@ interface ProductCardProps {
 }
 
 export function ProductCard({ product, onOpenProduct, onOpenStore }: ProductCardProps) {
+  const { t } = useTranslation();
   const { addToCart, toggleWishlist, wishlist } = useMarketplace();
   const isSaved = wishlist.includes(product.id);
   const discountPct =
@@ -52,7 +54,7 @@ export function ProductCard({ product, onOpenProduct, onOpenStore }: ProductCard
             type="button"
             onClick={() => toggleWishlist(product.id)}
             className="absolute top-3 right-3 w-9 h-9 rounded-full bg-white/95 text-charcoal-700 hover:text-harvest-600 flex items-center justify-center shadow-sm cursor-pointer transition-transform duration-150 active:scale-90"
-            aria-label={isSaved ? 'Remove from wishlist' : 'Save to wishlist'}
+            aria-label={isSaved ? t('removeFromWishlist') : t('addToWishlist')}
           >
             <Heart className={`w-4 h-4 ${isSaved ? 'fill-harvest-500 text-harvest-500' : ''}`} />
           </button>
@@ -145,10 +147,10 @@ export function ProductCard({ product, onOpenProduct, onOpenStore }: ProductCard
               type="button"
               disabled={product.stock <= 0}
               onClick={() => addToCart(product, product.minOrderQty || 1)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-forest-900 text-white text-xs font-semibold hover:bg-forest-800 disabled:bg-charcoal-500/40 disabled:cursor-not-allowed transition-all duration-150 active:scale-95 whitespace-nowrap shrink-0 cursor-pointer"
+              className="btn-press inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-forest-900 text-white text-xs font-semibold hover:bg-forest-800 disabled:bg-charcoal-500/40 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
             >
               <ShoppingCart className="w-3.5 h-3.5" />
-              {product.stock > 0 ? 'Add' : 'Out'}
+              {product.stock > 0 ? t('addToCart') : t('outOfStock')}
             </button>
           </div>
         </div>

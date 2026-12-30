@@ -4,6 +4,7 @@ import { Loader2, ShieldCheck } from 'lucide-react';
 import { AiAssistantDrawer } from './components/AiAssistantDrawer';
 import { CartDrawer } from './components/CartDrawer';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { FloatingSupportWidget } from './components/FloatingSupportWidget';
 import { Footer } from './components/Footer';
 import { Navbar } from './components/Navbar';
 import { ToastStack } from './components/ToastStack';
@@ -198,7 +199,7 @@ function AgriMartShell() {
       case 'customer':
         return <CustomerDashboard key={route.tab || 'orders'} initialTab={route.tab} navigate={navigate} />;
       case 'farmer':
-        return <FarmerDashboard key={route.tab || 'overview'} initialTab={route.tab} navigate={navigate} />;
+        return <FarmerDashboard key={route.tab || 'add-product'} initialTab={route.tab} navigate={navigate} />;
       case 'delivery':
         return <DeliveryDashboard key={route.tab || 'requests'} initialTab={route.tab} navigate={navigate} />;
       case 'admin':
@@ -212,8 +213,8 @@ function AgriMartShell() {
 
   return (
     <div
-      className={`min-h-screen flex flex-col text-charcoal-900 ${
-        isProtectedDashboard ? 'bg-earth-50' : 'bg-white'
+      className={`min-h-screen flex flex-col text-charcoal-900 dark:text-[#e9f2eb] ${
+        isProtectedDashboard ? 'bg-earth-50 dark:bg-[#0b1610]' : 'bg-white dark:bg-[#0b1610]'
       }`}
     >
       <Navbar route={route} navigate={navigate} />
@@ -238,6 +239,7 @@ function AgriMartShell() {
       <AiAssistantDrawer
         onOpenProduct={(productId) => navigate({ page: 'product', productId })}
       />
+      <FloatingSupportWidget navigate={navigate} />
       <ToastStack />
     </div>
   );

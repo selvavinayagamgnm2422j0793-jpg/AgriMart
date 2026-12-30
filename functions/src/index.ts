@@ -1,6 +1,11 @@
+import { getAuth } from 'firebase-admin/auth';
 import { FieldValue } from 'firebase-admin/firestore';
 import { logger } from 'firebase-functions';
-import { onDocumentCreated, onDocumentWritten } from 'firebase-functions/v2/firestore';
+import {
+  onDocumentCreated,
+  onDocumentUpdated,
+  onDocumentWritten,
+} from 'firebase-functions/v2/firestore';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
 import { z } from 'zod';
 import {
@@ -756,3 +761,137 @@ export const getOrderTracking = onCall(callableOptions, async (request) => {
     })),
   };
 });
+
+/**
+ * 8. adminSetUserAccountStatus (2nd Gen Callable — Admin Only)
+ * Blocks/unblocks a user in BOTH Firebase Auth (revoking tokens via disabled flag)
+ * and Firestore `users/{uid}`, preventing self-block and admin-account modification.
+ */
+const AdminBlockUserSchema = z.object({
+  targetUid: z.string().min(4).max(128),
+  blocked: z.boolean(),
+});
+
+export const adminSetUserAccountStatus = onCall(callableOptions, async (request) => {
+  assertAppCheckIfEnabled(request);
+  if (!request.auth) {
+    throw new HttpsError('unauthenticated', 'Please sign in first.');
+  }
+
+  const caller = await verifyCallerRole(request.auth.uid);
+  if (!caller.isAdmin) {
+    throw new HttpsError('permission-denied', 'Administrator permission is required.');
+  }
+
+  const parsed = AdminBlockUserSchema.safeParse(request.data);
+  if (!parsed.success) {
+    throw new HttpsError('invalid-argument', 'Valid targetUid and blocked boolean required.');
+  }
+
+  const { targetUid, blocked } = parsed.data;
+  if (targetUid === caller.uid) {
+    throw new HttpsError('failed-precondition', 'Administrators cannot block their own account.');
+  }
+
+  const targetRef = db.collection('users').doc(targetUid);
+  const targetSnap = await targetRef.get();
+  if (!targetSnap.exists) {
+    throw new HttpsError('not-found', 'Target user profile not found.');
+  }
+  const targetData = targetSnap.data() as { role?: string; email?: string; fullName?: string };
+  if (targetData.role === 'admin') {
+    throw new HttpsError('failed-precondition', 'Administrator accounts cannot be blocked here.');
+  }
+
+  await getAuth().updateUser(targetUid, { disabled: blocked });
+  if (blocked) {
+    await getAuth().revokeRefreshTokens(targetUid);
+  }
+
+  const nextStatus = blocked ? 'suspended' : 'active';
+  await targetRef.update({
+    status: nextStatus,
+    updatedAt: FieldValue.serverTimestamp(),
+  });
+
+  await db.collection('auditLogs').add({
+    actorUid: caller.uid,
+    actorEmail: request.auth.token.email || 'admin',
+    action: blocked ? 'block_user' : 'unblock_user',
+    entityType: 'users',
+    entityId: targetUid,
+    summary: `${blocked ? 'Blocked' : 'Unblocked'} user ${targetData.fullName || targetUid} (${targetData.email || ''}).`,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+
+  return { ok: true, targetUid, status: nextStatus, authDisabled: blocked };
+});
+
+/**
+ * 9. onSellerOrderCancelledRestoreStock (2nd Gen Firestore Trigger)
+ * Atomically restores reserved product inventory when a sellerOrder transitions
+ * to 'Cancelled', and cancels any open deliveryRequest for that sellerOrder.
+ */
+export const onSellerOrderCancelledRestoreStock = onDocumentUpdated(
+  {
+    region: REGION,
+    database: DATABASE_ID,
+    document: 'sellerOrders/{sellerOrderId}',
+  },
+  async (event) => {
+    const before = event.data?.before.data() as Record<string, unknown> | undefined;
+    const after = event.data?.after.data() as Record<string, unknown> | undefined;
+    if (!before || !after) return;
+
+    if (before.status === 'Cancelled' || after.status !== 'Cancelled') {
+      return;
+    }
+
+    const sellerOrderId = event.params.sellerOrderId;
+    const items = Array.isArray(after.items)
+      ? (after.items as Array<{ productId?: string; quantity?: number }>)
+      : [];
+
+    if (items.length > 0) {
+      await db.runTransaction(async (tx) => {
+        for (const item of items) {
+          const productId = String(item.productId || '');
+          const qty = Math.max(0, Math.floor(Number(item.quantity || 0)));
+          if (!productId || qty <= 0) continue;
+
+          const prodRef = db.collection('products').doc(productId);
+          const prodSnap = await tx.get(prodRef);
+          if (!prodSnap.exists) continue;
+          const currentStock = Number(prodSnap.data()?.stock || 0);
+          tx.update(prodRef, {
+            stock: currentStock + qty,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
+      });
+    }
+
+    // Cancel any open/unpicked delivery request for this sellerOrder
+    const reqSnap = await db
+      .collection('deliveryRequests')
+      .where('sellerOrderId', '==', sellerOrderId)
+      .get();
+
+    const batch = db.batch();
+    let changed = false;
+    for (const d of reqSnap.docs) {
+      const reqStatus = String(d.data()?.status || '');
+      if (reqStatus === 'pending' || reqStatus === 'accepted') {
+        batch.update(d.ref, {
+          status: 'cancelled',
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        changed = true;
+      }
+    }
+    if (changed) {
+      await batch.commit();
+    }
+    logger.info('seller_order_cancelled_stock_restored', { sellerOrderId, itemCount: items.length });
+  }
+);
