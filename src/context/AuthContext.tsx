@@ -111,6 +111,19 @@ interface AuthContextValue {
     }
   ) => Promise<{ user: User; needsEmailVerification: boolean }>;
   resetPassword: (email: string) => Promise<void>;
+  resendVerificationEmail: () => Promise<void>;
+  checkEmailVerificationStatus: () => Promise<{
+    verified: boolean;
+    profile: UserProfile | null;
+    issue: AuthIssue;
+  }>;
+  completeVerifiedProfile: (payload: {
+    fullName: string;
+    phone: string;
+    role: Exclude<UserRole, 'admin'>;
+    farmer?: PendingFarmerDetails;
+    delivery?: PendingDeliveryDetails;
+  }) => Promise<{ profile: UserProfile; issue: AuthIssue }>;
   refreshProfile: () => Promise<void>;
   logout: () => Promise<void>;
   clearAuthIssue: () => void;
@@ -671,8 +684,35 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         allowCreateCustomerOnMissing: false,
       });
       if (res.issue === 'missing_profile') {
-        await signOut(auth).catch(() => {});
-        applyResolved(null, {
+        // Check if this UID was permanently deleted by an admin (when server backend is active)
+        let deletedByAdmin = false;
+        try {
+          const token = await cred.user.getIdToken();
+          const checkResp = await fetch('/api/auth/check-deleted', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (checkResp.ok) {
+            const checkData = (await checkResp.json()) as { deletedByAdmin?: boolean };
+            deletedByAdmin = Boolean(checkData.deletedByAdmin);
+          }
+        } catch {
+          // Non-blocking when backend service account is unavailable
+        }
+        if (deletedByAdmin) {
+          await signOut(auth).catch(() => {});
+          applyResolved(null, {
+            profile: null,
+            role: null,
+            farmerStatus: null,
+            deliveryStatus: null,
+            issue: 'missing_profile',
+          });
+          return { profile: null, issue: 'missing_profile' as const };
+        }
+        // Keep cred.user ONLY in blocked missing_profile state so user can explicitly complete
+        // an incomplete registration or sign out (App.tsx still blocks all dashboards).
+        applyResolved(cred.user, {
           profile: null,
           role: null,
           farmerStatus: null,
@@ -698,12 +738,45 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       try {
         assertOnlineForAuth();
         const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+        // Always refresh token/verification status so verified links clicked elsewhere apply immediately
+        try {
+          await cred.user.reload();
+          if (cred.user.emailVerified) {
+            await cred.user.getIdToken(true);
+          }
+        } catch {
+          // Continue with existing auth snapshot if reload fails transiently
+        }
         const res = await resolveAccountFromFirestore(cred.user, {
           allowCreateCustomerOnMissing: false,
         });
         if (res.issue === 'missing_profile') {
-          await signOut(auth).catch(() => {});
-          applyResolved(null, {
+          let deletedByAdmin = false;
+          try {
+            const token = await cred.user.getIdToken();
+            const checkResp = await fetch('/api/auth/check-deleted', {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${token}` },
+            });
+            if (checkResp.ok) {
+              const checkData = (await checkResp.json()) as { deletedByAdmin?: boolean };
+              deletedByAdmin = Boolean(checkData.deletedByAdmin);
+            }
+          } catch {
+            // Non-blocking when backend service account is unavailable
+          }
+          if (deletedByAdmin) {
+            await signOut(auth).catch(() => {});
+            applyResolved(null, {
+              profile: null,
+              role: null,
+              farmerStatus: null,
+              deliveryStatus: null,
+              issue: 'missing_profile',
+            });
+            return { profile: null, issue: 'missing_profile' as const };
+          }
+          applyResolved(cred.user, {
             profile: null,
             role: null,
             farmerStatus: null,
@@ -882,6 +955,181 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await sendPasswordResetEmail(auth, email.trim());
   }, []);
 
+  const resendVerificationEmail = useCallback(async () => {
+    assertOnlineForAuth();
+    const user = auth.currentUser;
+    if (!user) {
+      throw new Error('Please sign in with your email and password first so we can resend your verification email.');
+    }
+    await user.reload();
+    if (user.emailVerified) {
+      await user.getIdToken(true);
+      return;
+    }
+    await sendEmailVerification(user);
+  }, []);
+
+  const checkEmailVerificationStatus = useCallback(async () => {
+    assertOnlineForAuth();
+    const user = auth.currentUser;
+    if (!user) {
+      return { verified: false, profile: null, issue: 'email_unverified' as AuthIssue };
+    }
+    manualFlowRef.current = true;
+    setRoleLoading(true);
+    try {
+      await user.reload();
+      if (!user.emailVerified) {
+        return { verified: false, profile: null, issue: 'email_unverified' as AuthIssue };
+      }
+      // Force-refresh ID token so Firestore Security Rules immediately see email_verified == true
+      await user.getIdToken(true);
+      const res = await resolveAccountFromFirestore(user, {
+        allowCreateCustomerOnMissing: false,
+      });
+      applyResolved(user, res);
+      return { verified: true, profile: res.profile, issue: res.issue };
+    } finally {
+      setRoleLoading(false);
+      setAuthReady(true);
+      manualFlowRef.current = false;
+    }
+  }, [applyResolved]);
+
+  const completeVerifiedProfile = useCallback(
+    async (payload: {
+      fullName: string;
+      phone: string;
+      role: Exclude<UserRole, 'admin'>;
+      farmer?: PendingFarmerDetails;
+      delivery?: PendingDeliveryDetails;
+    }) => {
+      assertOnlineForAuth();
+      const user = auth.currentUser;
+      if (!user) {
+        throw new Error('Please sign in again to complete your profile setup.');
+      }
+      await user.reload();
+      if (!user.emailVerified) {
+        throw new Error('Please verify your email address before completing your profile.');
+      }
+      await user.getIdToken(true);
+
+      // Refuse restoring any UID recorded as permanently deleted by an administrator
+      try {
+        const token = await user.getIdToken();
+        const checkResp = await fetch('/api/auth/check-deleted', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (checkResp.ok) {
+          const checkData = (await checkResp.json()) as { deletedByAdmin?: boolean };
+          if (checkData.deletedByAdmin) {
+            await signOut(auth).catch(() => {});
+            applyResolved(null, null);
+            throw new Error(
+              'This account was permanently deleted by an administrator and cannot be restored. Please contact support or register with a new account after deletion completes.'
+            );
+          }
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('permanently deleted')) {
+          throw err;
+        }
+      }
+
+      const safeRole = normalizeRegisterRole(payload.role);
+      const userRef = doc(db, 'users', user.uid);
+      const existingSnap = await withTimeout(
+        getDoc(userRef),
+        FIRESTORE_OP_TIMEOUT_MS,
+        'checking existing profile'
+      );
+      if (existingSnap.exists()) {
+        // Never overwrite an existing profile (preserves suspended status, role, and approvals)
+        const res = await resolveAccountFromFirestore(user, {
+          allowCreateCustomerOnMissing: false,
+        });
+        applyResolved(user, res);
+        if (!res.profile) {
+          throw new Error('Unable to load your existing profile.');
+        }
+        return { profile: res.profile, issue: res.issue };
+      }
+
+      const cleanName = (payload.fullName || user.displayName || user.email?.split('@')[0] || 'AgriMart User')
+        .trim()
+        .slice(0, 120);
+      const cleanPhone = (payload.phone || user.phoneNumber || '').trim().slice(0, 20);
+      const cleanEmail = (user.email || '').trim().toLowerCase().slice(0, 160);
+
+      if (safeRole === 'farmer') {
+        if (
+          !payload.farmer ||
+          payload.farmer.farmName.trim().length < 2 ||
+          payload.farmer.farmAddress.trim().length < 4 ||
+          payload.farmer.village.trim().length < 1 ||
+          !/^\d{6}$/.test(payload.farmer.pinCode.trim()) ||
+          cleanPhone.length < 7
+        ) {
+          throw new Error('Please complete all required farm verification details (including mobile number and 6-digit PIN code).');
+        }
+      }
+      if (safeRole === 'delivery' && (!payload.delivery || cleanPhone.length < 7)) {
+        throw new Error('Please enter your mobile number and delivery region details.');
+      }
+
+      manualFlowRef.current = true;
+      setRoleLoading(true);
+      try {
+        const newProfile: UserProfile = {
+          uid: user.uid,
+          fullName: cleanName,
+          email: cleanEmail,
+          phone: cleanPhone,
+          role: safeRole, // Strictly customer | farmer | delivery — never admin
+          status: 'active',
+        };
+        await withTimeout(
+          setDoc(userRef, {
+            ...newProfile,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+          FIRESTORE_OP_TIMEOUT_MS,
+          'creating user profile'
+        );
+
+        await ensureRoleSubdocsFromPending(user, safeRole, {
+          uid: user.uid,
+          email: cleanEmail,
+          fullName: cleanName,
+          phone: cleanPhone,
+          role: safeRole,
+          farmer: payload.farmer,
+          delivery: payload.delivery,
+          createdAtMs: Date.now(),
+        });
+        clearPendingRegistration(cleanEmail);
+
+        const resolved: ResolvedAccount = {
+          profile: newProfile,
+          role: safeRole,
+          farmerStatus: safeRole === 'farmer' ? 'pending' : null,
+          deliveryStatus: safeRole === 'delivery' ? 'pending' : null,
+          issue: null,
+        };
+        applyResolved(user, resolved);
+        return { profile: newProfile, issue: null };
+      } finally {
+        setRoleLoading(false);
+        setAuthReady(true);
+        manualFlowRef.current = false;
+      }
+    },
+    [applyResolved]
+  );
+
   const refreshProfile = useCallback(async () => {
     if (auth.currentUser) {
       await hydrateUser(auth.currentUser);
@@ -924,6 +1172,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       registerRoleWithGoogle,
       registerRoleWithEmail,
       resetPassword,
+      resendVerificationEmail,
+      checkEmailVerificationStatus,
+      completeVerifiedProfile,
       refreshProfile,
       logout,
       clearAuthIssue,
@@ -944,6 +1195,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       registerRoleWithGoogle,
       registerRoleWithEmail,
       resetPassword,
+      resendVerificationEmail,
+      checkEmailVerificationStatus,
+      completeVerifiedProfile,
       refreshProfile,
       logout,
       clearAuthIssue,

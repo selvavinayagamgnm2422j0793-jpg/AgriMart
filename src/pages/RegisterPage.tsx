@@ -399,9 +399,22 @@ export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPag
         </div>
 
         {error && (
-          <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800 flex items-start gap-2.5">
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-            <span>{error}</span>
+          <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800 space-y-2.5">
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{error}</span>
+            </div>
+            {error.toLowerCase().includes('already exists') && (
+              <div className="pl-6">
+                <button
+                  type="button"
+                  onClick={() => navigate({ page: 'login' })}
+                  className="inline-flex items-center px-3.5 py-1.5 rounded-lg bg-forest-900 hover:bg-forest-800 text-white text-xs font-semibold cursor-pointer"
+                >
+                  Go to Login &amp; Resend Verification
+                </button>
+              </div>
+            )}
           </div>
         )}
 

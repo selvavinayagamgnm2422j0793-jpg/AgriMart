@@ -339,9 +339,48 @@ export async function deleteUserAccountWithServiceAccount(params: {
     }
   }
 
+  // 5. Revoke tokens & delete Firebase Auth account FIRST (retry-safe on USER_NOT_FOUND)
+  // Doing Auth deletion before Firestore cleanup guarantees a transient Auth error
+  // never leaves an orphaned Auth email with a missing Firestore profile.
+  const idBase = `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}`;
+  await fetch(`${idBase}/accounts:update`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      localId: targetUid,
+      validSince: String(Math.floor(Date.now() / 1000)),
+    }),
+  }).catch(() => undefined);
+
+  const delAuthResp = await fetch(`${idBase}/accounts:delete`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ localId: targetUid }),
+  });
+
+  if (!delAuthResp.ok) {
+    const body = (await delAuthResp.json().catch(() => ({}))) as {
+      error?: { message?: string };
+    };
+    const errCode = body.error?.message || '';
+    if (errCode !== 'USER_NOT_FOUND') {
+      console.error('[admin-delete] Auth delete failed:', { targetUid, projectId, status: delAuthResp.status, errCode });
+      throw new AdminDeleteHttpError(
+        502,
+        'Firebase Authentication deletion failed before removing Firestore records. No account data was deleted; retry deletion to complete cleanly.'
+      );
+    }
+  }
+
   const nowIso = new Date().toISOString();
 
-  // 5. Archive farmer products & disable store (safe when sub-docs are missing)
+  // 6. Archive farmer products & disable store (safe when sub-docs are missing)
   let archivedProducts = 0;
   if (targetRole === 'farmer' || Boolean(targetFarmerDoc)) {
     const prods = await fsQueryEquals(base, accessToken, 'products', 'sellerId', targetUid);
@@ -378,12 +417,12 @@ export async function deleteUserAccountWithServiceAccount(params: {
     }
   }
 
-  // 6. Delete delivery partner profile (clears fcmTokens)
+  // 7. Delete delivery partner profile (clears fcmTokens)
   if (targetPartnerDoc) {
     await fsDeleteName(accessToken, targetPartnerDoc.name);
   }
 
-  // 7. Delete personal transient collections (preserves orders, invoices, payments, payouts)
+  // 8. Delete personal transient collections (preserves orders, invoices, payments, payouts)
   const [addresses, notifications] = await Promise.all([
     fsQueryEquals(base, accessToken, 'addresses', 'userId', targetUid),
     fsQueryEquals(base, accessToken, 'notifications', 'userId', targetUid),
@@ -395,46 +434,9 @@ export async function deleteUserAccountWithServiceAccount(params: {
     ...notifications.map((d) => fsDeleteName(accessToken, d.name)),
   ]);
 
-  // 8. Delete Firestore user profile
+  // 9. Delete Firestore user profile
   if (targetUserDoc) {
     await fsDeleteName(accessToken, targetUserDoc.name);
-  }
-
-  // 9. Revoke tokens & delete Firebase Auth account via Identity Toolkit Admin REST (retry-safe)
-  const idBase = `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}`;
-  await fetch(`${idBase}/accounts:update`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      localId: targetUid,
-      validSince: String(Math.floor(Date.now() / 1000)),
-    }),
-  }).catch(() => undefined);
-
-  const delAuthResp = await fetch(`${idBase}/accounts:delete`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ localId: targetUid }),
-  });
-
-  if (!delAuthResp.ok) {
-    const body = (await delAuthResp.json().catch(() => ({}))) as {
-      error?: { message?: string };
-    };
-    const errCode = body.error?.message || '';
-    if (errCode !== 'USER_NOT_FOUND') {
-      console.error('[admin-delete] Auth delete failed:', { targetUid, projectId, status: delAuthResp.status, errCode });
-      throw new AdminDeleteHttpError(
-        502,
-        'Firestore cleanup succeeded, but Firebase Authentication deletion failed. Retry deletion to complete cleanly.'
-      );
-    }
   }
 
   // 10. Write immutable audit log
@@ -461,4 +463,26 @@ export async function deleteUserAccountWithServiceAccount(params: {
     deletedFromFirestore: true,
     via: 'server_admin_rest',
   };
+}
+
+/**
+ * Checks whether the given UID has an admin `delete_user` entry in immutable auditLogs.
+ * Returns { configured: false, deletedByAdmin: false } when no service account is set.
+ */
+export async function wasUidDeletedByAdmin(
+  uid: string
+): Promise<{ configured: boolean; deletedByAdmin: boolean }> {
+  const sa = loadServiceAccount();
+  if (!sa) return { configured: false, deletedByAdmin: false };
+  const projectId = sa.project_id || process.env.FIREBASE_PROJECT_ID || DEFAULT_PROJECT_ID;
+  const databaseId = process.env.FIREBASE_DATABASE_ID || DEFAULT_DATABASE_ID;
+  const base = makeFirestoreBase(projectId, databaseId);
+  try {
+    const accessToken = await getGoogleAccessToken(sa);
+    const logs = await fsQueryEquals(base, accessToken, 'auditLogs', 'entityId', uid);
+    const deleted = logs.some((doc) => getStringField(doc, 'action') === 'delete_user');
+    return { configured: true, deletedByAdmin: deleted };
+  } catch {
+    return { configured: true, deletedByAdmin: false };
+  }
 }

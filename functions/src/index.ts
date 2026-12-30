@@ -1016,7 +1016,33 @@ export const adminDeleteUserAccount = onCall(callableOptions, async (request) =>
       }
     }
 
-    // 1. Archive all farmer products and disable store so items leave marketplace immediately
+    // 1. Revoke tokens and delete user from Firebase Authentication FIRST (retry-safe)
+    // Guarantees a transient Auth error never leaves an orphaned Auth email without a Firestore profile.
+    let deletedFromAuth = false;
+    try {
+      await getAuth().revokeRefreshTokens(targetUid);
+      await getAuth().deleteUser(targetUid);
+      deletedFromAuth = true;
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code || '';
+      if (code === 'auth/user-not-found') {
+        deletedFromAuth = true;
+      } else {
+        logger.error('admin_delete_user_auth_failed', {
+          projectId: process.env.GCLOUD_PROJECT || 'tangential-yew-pdrm3',
+          databaseId: DATABASE_ID,
+          callerUid: caller.uid,
+          targetUid,
+          code,
+        });
+        throw new HttpsError(
+          'internal',
+          'Firebase Authentication deletion failed before removing Firestore records. No account data was deleted; retry deletion.'
+        );
+      }
+    }
+
+    // 2. Archive all farmer products and disable store so items leave marketplace immediately
     let archivedProducts = 0;
     if (targetRole === 'farmer' || targetFarmerSnap.exists) {
       const prodSnap = await db.collection('products').where('sellerId', '==', targetUid).get();
@@ -1049,12 +1075,12 @@ export const adminDeleteUserAccount = onCall(callableOptions, async (request) =>
       }
     }
 
-    // 2. Remove delivery partner profile & obsolete push notification tokens
+    // 3. Remove delivery partner profile & obsolete push notification tokens
     if (targetPartnerSnap.exists) {
       await targetPartnerSnap.ref.delete();
     }
 
-    // 3. Remove carts, wishlists, saved addresses, and notifications (preserves orders/payments/invoices)
+    // 4. Remove carts, wishlists, saved addresses, and notifications (preserves orders/payments/invoices)
     const [addressesSnap, notificationsSnap] = await Promise.all([
       db.collection('addresses').where('userId', '==', targetUid).get(),
       db.collection('notifications').where('userId', '==', targetUid).get(),
@@ -1067,34 +1093,9 @@ export const adminDeleteUserAccount = onCall(callableOptions, async (request) =>
       deleteDocsInBatches(notificationsSnap.docs),
     ]);
 
-    // 4. Delete the Firestore user profile document
+    // 5. Delete the Firestore user profile document
     if (targetUserSnap.exists) {
       await targetUserSnap.ref.delete();
-    }
-
-    // 5. Revoke tokens and delete user from Firebase Authentication (retry-safe)
-    let deletedFromAuth = false;
-    try {
-      await getAuth().revokeRefreshTokens(targetUid);
-      await getAuth().deleteUser(targetUid);
-      deletedFromAuth = true;
-    } catch (err) {
-      const code = (err as { code?: string } | null)?.code || '';
-      if (code === 'auth/user-not-found') {
-        deletedFromAuth = true;
-      } else {
-        logger.error('admin_delete_user_auth_failed', {
-          projectId: process.env.GCLOUD_PROJECT || 'tangential-yew-pdrm3',
-          databaseId: DATABASE_ID,
-          callerUid: caller.uid,
-          targetUid,
-          code,
-        });
-        throw new HttpsError(
-          'internal',
-          'Firestore cleanup succeeded, but Firebase Authentication deletion failed. Retry deletion to finish cleanly.'
-        );
-      }
     }
 
     // 6. Write immutable audit log entry

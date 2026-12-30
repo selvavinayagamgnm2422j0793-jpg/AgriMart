@@ -10,9 +10,11 @@ import {
   Mail,
   ShieldCheck,
 } from 'lucide-react';
+import { FARM_TYPES, getDistrictsForState, INDIAN_STATES } from '../constants/indiaLocations';
 import { useAuth } from '../context/AuthContext';
 import { useMarketplace } from '../context/MarketplaceContext';
 import { formatFirebaseAuthError } from '../lib/authErrors';
+import type { SelfRegisterRole } from '../lib/pendingRegistration';
 import { getDashboardRouteForRole, type AppRoute } from '../types';
 
 interface LoginPageProps {
@@ -25,7 +27,18 @@ function formatAuthError(err: unknown, context: 'login' | 'google' | 'reset' = '
 }
 
 export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
-  const { signInWithEmail, signInWithGoogleLogin, resetPassword, authIssue, clearAuthIssue } = useAuth();
+  const {
+    firebaseUser,
+    signInWithEmail,
+    signInWithGoogleLogin,
+    resetPassword,
+    resendVerificationEmail,
+    checkEmailVerificationStatus,
+    completeVerifiedProfile,
+    logout,
+    authIssue,
+    clearAuthIssue,
+  } = useAuth();
   const { pushToast } = useMarketplace();
 
   const [email, setEmail] = useState('');
@@ -33,8 +46,25 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
   const [showPassword, setShowPassword] = useState(false);
   const [forgotMode, setForgotMode] = useState(false);
   const [resetSent, setResetSent] = useState(false);
+  const [verifySentMsg, setVerifySentMsg] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+  // Incomplete verified-profile recovery form state (never allows admin role)
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
+  const [recoveryRole, setRecoveryRole] = useState<SelfRegisterRole>('customer');
+  const [recoveryName, setRecoveryName] = useState('');
+  const [recoveryPhone, setRecoveryPhone] = useState('');
+  const [recoveryFarmName, setRecoveryFarmName] = useState('');
+  const [recoveryFarmAddress, setRecoveryFarmAddress] = useState('');
+  const [recoveryState, setRecoveryState] = useState('Tamil Nadu');
+  const [recoveryDistrict, setRecoveryDistrict] = useState('Thanjavur');
+  const [recoveryVillage, setRecoveryVillage] = useState('');
+  const [recoveryPinCode, setRecoveryPinCode] = useState('');
+  const [recoveryFarmType, setRecoveryFarmType] = useState(FARM_TYPES[0]);
+  const [recoveryVehicle, setRecoveryVehicle] = useState('Electric Two-Wheeler');
+
+  const recoveryDistricts = getDistrictsForState(recoveryState);
 
   const handleIssueFeedback = (issue: string | null) => {
     if (issue === 'suspended') {
@@ -123,12 +153,97 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
     }
   };
 
+  const handleResendVerification = async () => {
+    setError('');
+    setVerifySentMsg('');
+    setLoading(true);
+    try {
+      await resendVerificationEmail();
+      setVerifySentMsg('Verification email sent! Please check your inbox and spam folder, then click "I\'ve Verified — Continue".');
+      pushToast('Verification email sent.', 'success');
+    } catch (err) {
+      setError(formatAuthError(err, 'login'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleCheckVerification = async () => {
+    setError('');
+    setVerifySentMsg('');
+    setLoading(true);
+    try {
+      const res = await checkEmailVerificationStatus();
+      if (!res.verified) {
+        setError('Your email is not verified yet. Open the verification link in your inbox, then try again.');
+        return;
+      }
+      if (handleIssueFeedback(res.issue)) return;
+      if (res.profile) {
+        pushToast(`Email verified! Welcome, ${res.profile.fullName}`, 'success');
+        navigate(getDashboardRouteForRole(res.profile.role), true);
+      }
+    } catch (err) {
+      setError(formatAuthError(err, 'login'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleCompleteProfile = async (e: FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setLoading(true);
+    try {
+      const res = await completeVerifiedProfile({
+        fullName: recoveryName || firebaseUser?.displayName || '',
+        phone: recoveryPhone,
+        role: recoveryRole,
+        farmer:
+          recoveryRole === 'farmer'
+            ? {
+                farmName: recoveryFarmName,
+                farmAddress: recoveryFarmAddress,
+                state: recoveryState,
+                district: recoveryDistrict,
+                village: recoveryVillage,
+                pinCode: recoveryPinCode,
+                farmType: recoveryFarmType,
+              }
+            : undefined,
+        delivery:
+          recoveryRole === 'delivery'
+            ? {
+                vehicleType: recoveryVehicle,
+                state: recoveryState,
+                district: recoveryDistrict,
+              }
+            : undefined,
+      });
+      if (handleIssueFeedback(res.issue)) return;
+      setRecoveryOpen(false);
+      pushToast(
+        res.profile.role === 'farmer'
+          ? 'Farmer profile submitted for Admin approval.'
+          : res.profile.role === 'delivery'
+            ? 'Delivery partner profile submitted for Admin approval.'
+            : `Welcome to AgriMart, ${res.profile.fullName}`,
+        'success'
+      );
+      navigate(getDashboardRouteForRole(res.profile.role), true);
+    } catch (err) {
+      setError(formatAuthError(err, 'login'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const activeIssueMessage =
     error ||
     (authIssue === 'suspended'
       ? 'Your account has been suspended by an administrator. Please contact AgriMart support.'
       : authIssue === 'missing_profile'
-        ? 'This account has been deleted or is not registered with AgriMart. Please register again to create a new account.'
+        ? 'Your email is authenticated in Firebase, but no AgriMart profile exists in our database (incomplete registration or previously deleted account).'
         : authIssue === 'email_unverified'
           ? 'Please verify your email address before signing in to your dashboard.'
           : authIssue === 'timeout'
@@ -172,30 +287,242 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
             </div>
           )}
 
+          {verifySentMsg && (
+            <div className="mb-4 p-3.5 rounded-lg bg-fresh-50 border border-fresh-600/30 text-xs text-forest-900 flex items-start gap-2.5">
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-fresh-600" />
+              <span>{verifySentMsg}</span>
+            </div>
+          )}
+
           {activeIssueMessage && (
             <div className="mb-5 p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800 space-y-2.5 leading-relaxed">
               <div className="flex items-start gap-2.5">
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>{activeIssueMessage}</span>
               </div>
+
+              {authIssue === 'email_unverified' && firebaseUser && (
+                <div className="pl-6 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => void handleResendVerification()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-forest-900 hover:bg-forest-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    Resend Verification Email
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => void handleCheckVerification()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-forest-900 text-forest-900 bg-white hover:bg-fresh-50 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    I&apos;ve Verified — Continue
+                  </button>
+                </div>
+              )}
+
               {(authIssue === 'missing_profile' ||
                 activeIssueMessage.toLowerCase().includes('deleted') ||
                 activeIssueMessage.toLowerCase().includes('not registered') ||
                 activeIssueMessage.toLowerCase().includes('invalid email')) && (
-                <div className="pl-6">
+                <div className="pl-6 flex flex-wrap gap-2">
+                  {authIssue === 'missing_profile' && firebaseUser?.emailVerified && (
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => {
+                        setRecoveryName(firebaseUser.displayName || '');
+                        setRecoveryPhone(firebaseUser.phoneNumber || '');
+                        setRecoveryOpen((prev) => !prev);
+                      }}
+                      className="inline-flex items-center px-3.5 py-1.5 rounded-lg bg-forest-900 hover:bg-forest-800 text-white text-xs font-semibold cursor-pointer transition-colors"
+                    >
+                      {recoveryOpen ? 'Hide Profile Setup' : 'Complete Profile Setup'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
+                      setRecoveryOpen(false);
+                      void logout();
                       clearAuthIssue();
                       navigate({ page: 'register', roleType: 'customer' });
                     }}
-                    className="inline-flex items-center px-3.5 py-1.5 rounded-lg bg-forest-900 hover:bg-forest-800 text-white text-xs font-semibold cursor-pointer transition-colors"
+                    className="inline-flex items-center px-3.5 py-1.5 rounded-lg border border-charcoal-900/20 bg-white hover:bg-canvas-50 text-charcoal-900 text-xs font-semibold cursor-pointer transition-colors"
                   >
                     Register Now
                   </button>
+                  {firebaseUser && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRecoveryOpen(false);
+                        void logout();
+                        clearAuthIssue();
+                        setError('');
+                      }}
+                      className="inline-flex items-center px-3 py-1.5 rounded-lg text-red-800 underline text-xs font-semibold cursor-pointer"
+                    >
+                      Sign Out
+                    </button>
+                  )}
                 </div>
               )}
             </div>
+          )}
+
+          {recoveryOpen && authIssue === 'missing_profile' && firebaseUser?.emailVerified && (
+            <form
+              onSubmit={(e) => void handleCompleteProfile(e)}
+              className="mb-5 p-4 rounded-xl border border-forest-900/20 bg-canvas-50 space-y-3"
+            >
+              <div>
+                <h3 className="text-sm font-bold text-charcoal-900">Complete Your AgriMart Profile</h3>
+                <p className="text-xs text-charcoal-600 mt-0.5">
+                  Verified email: <strong>{firebaseUser.email}</strong>. Select your role to finish registration. Farmers and Delivery Partners remain pending Admin approval.
+                </p>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {(['customer', 'farmer', 'delivery'] as const).map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setRecoveryRole(r)}
+                    className={`py-2 px-2 rounded-lg border text-xs font-semibold cursor-pointer capitalize ${
+                      recoveryRole === r
+                        ? 'border-forest-900 bg-fresh-50 text-forest-900'
+                        : 'border-border-hairline bg-white text-charcoal-700'
+                    }`}
+                  >
+                    {r === 'delivery' ? 'Delivery' : r}
+                  </button>
+                ))}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <input
+                  required
+                  placeholder="Full Name"
+                  value={recoveryName}
+                  onChange={(e) => setRecoveryName(e.target.value)}
+                  className="px-3 py-2 rounded-lg border border-border-hairline bg-white text-xs"
+                />
+                <input
+                  required={recoveryRole !== 'customer'}
+                  placeholder="Mobile Number"
+                  value={recoveryPhone}
+                  onChange={(e) => setRecoveryPhone(e.target.value)}
+                  className="px-3 py-2 rounded-lg border border-border-hairline bg-white text-xs"
+                />
+              </div>
+              {recoveryRole === 'farmer' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <input
+                    required
+                    placeholder="Farm / Store Name"
+                    value={recoveryFarmName}
+                    onChange={(e) => setRecoveryFarmName(e.target.value)}
+                    className="px-3 py-2 rounded-lg border border-border-hairline bg-white text-xs"
+                  />
+                  <select
+                    value={recoveryFarmType}
+                    onChange={(e) => setRecoveryFarmType(e.target.value)}
+                    className="px-3 py-2 rounded-lg border border-border-hairline bg-white text-xs"
+                  >
+                    {FARM_TYPES.map((ft) => (
+                      <option key={ft} value={ft}>{ft}</option>
+                    ))}
+                  </select>
+                  <input
+                    required
+                    placeholder="Farm Address"
+                    value={recoveryFarmAddress}
+                    onChange={(e) => setRecoveryFarmAddress(e.target.value)}
+                    className="sm:col-span-2 px-3 py-2 rounded-lg border border-border-hairline bg-white text-xs"
+                  />
+                  <select
+                    value={recoveryState}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setRecoveryState(next);
+                      setRecoveryDistrict(getDistrictsForState(next)[0] || '');
+                    }}
+                    className="px-3 py-2 rounded-lg border border-border-hairline bg-white text-xs"
+                  >
+                    {INDIAN_STATES.map((st) => (
+                      <option key={st} value={st}>{st}</option>
+                    ))}
+                  </select>
+                  <select
+                    value={recoveryDistrict}
+                    onChange={(e) => setRecoveryDistrict(e.target.value)}
+                    className="px-3 py-2 rounded-lg border border-border-hairline bg-white text-xs"
+                  >
+                    {recoveryDistricts.map((d) => (
+                      <option key={d} value={d}>{d}</option>
+                    ))}
+                  </select>
+                  <input
+                    required
+                    placeholder="Village / Town"
+                    value={recoveryVillage}
+                    onChange={(e) => setRecoveryVillage(e.target.value)}
+                    className="px-3 py-2 rounded-lg border border-border-hairline bg-white text-xs"
+                  />
+                  <input
+                    required
+                    maxLength={6}
+                    placeholder="6-digit PIN Code"
+                    value={recoveryPinCode}
+                    onChange={(e) => setRecoveryPinCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    className="px-3 py-2 rounded-lg border border-border-hairline bg-white text-xs tabular-nums"
+                  />
+                </div>
+              )}
+              {recoveryRole === 'delivery' && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <select
+                    value={recoveryVehicle}
+                    onChange={(e) => setRecoveryVehicle(e.target.value)}
+                    className="px-3 py-2 rounded-lg border border-border-hairline bg-white text-xs"
+                  >
+                    <option value="Electric Two-Wheeler">Electric Two-Wheeler</option>
+                    <option value="Motorbike">Motorbike</option>
+                    <option value="Cargo Auto / 3-Wheeler">Cargo Auto / 3-Wheeler</option>
+                    <option value="Mini Truck / Van">Mini Truck / Van</option>
+                  </select>
+                  <select
+                    value={recoveryState}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setRecoveryState(next);
+                      setRecoveryDistrict(getDistrictsForState(next)[0] || '');
+                    }}
+                    className="px-3 py-2 rounded-lg border border-border-hairline bg-white text-xs"
+                  >
+                    {INDIAN_STATES.map((st) => (
+                      <option key={st} value={st}>{st}</option>
+                    ))}
+                  </select>
+                  <select
+                    value={recoveryDistrict}
+                    onChange={(e) => setRecoveryDistrict(e.target.value)}
+                    className="px-3 py-2 rounded-lg border border-border-hairline bg-white text-xs"
+                  >
+                    {recoveryDistricts.map((d) => (
+                      <option key={d} value={d}>{d}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full py-2.5 rounded-lg bg-forest-900 hover:bg-forest-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                {loading ? 'Saving profile...' : 'Save Profile & Continue'}
+              </button>
+            </form>
           )}
 
           {forgotMode ? (

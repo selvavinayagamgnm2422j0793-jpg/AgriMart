@@ -11,6 +11,7 @@ import {
   AdminDeleteHttpError,
   deleteUserAccountWithServiceAccount,
   isServiceAccountConfigured,
+  wasUidDeletedByAdmin,
 } from './serverAdminDelete.ts';
 
 dotenv.config();
@@ -522,6 +523,17 @@ app.post('/api/admin/users/delete', async (req: Request, res: Response) => {
       error: 'Unexpected server error while deleting account. No success was recorded; check server logs.',
     });
   }
+});
+
+// Self-check whether caller's own UID has an immutable admin `delete_user` audit entry
+app.post('/api/auth/check-deleted', async (req: Request, res: Response) => {
+  const verifiedUser = await verifyFirebaseIdToken(req);
+  if (!verifiedUser) {
+    res.status(401).json({ error: 'Valid Firebase authentication token required.' });
+    return;
+  }
+  const result = await wasUidDeletedByAdmin(verifiedUser.uid);
+  res.status(200).json(result);
 });
 
 async function startServer() {
