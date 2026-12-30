@@ -1646,7 +1646,10 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
               />
             </div>
             <p className="text-[11px] text-charcoal-600 leading-relaxed">
-              Executes server-side via Firebase Admin SDK (`adminDeleteUserAccount`). Historical orders, invoices, payments, and audit logs are preserved.
+              Executes server-side using the exact Firebase UID against database{' '}
+              <span className="font-mono">ai-studio-f50a1f06-d37a-4df8-b60a-693e3c89fd7c</span>{' '}
+              (via server <span className="font-mono">FIREBASE_SERVICE_ACCOUNT_JSON</span> or deployed Cloud Function{' '}
+              <span className="font-mono">adminDeleteUserAccount</span>). Orders, invoices, payments, and audit logs are preserved.
             </p>
           </div>
         )}

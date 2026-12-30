@@ -6,6 +6,11 @@ import dotenv from 'dotenv';
 import express, { type Request, type Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
 import { z } from 'zod';
+import {
+  AdminDeleteHttpError,
+  deleteUserAccountWithServiceAccount,
+  isServiceAccountConfigured,
+} from './serverAdminDelete.ts';
 
 dotenv.config();
 
@@ -130,6 +135,7 @@ app.get('/api/config/status', (_req: Request, res: Response) => {
     razorpayKeyId: RAZORPAY_KEY_ID ? RAZORPAY_KEY_ID : null,
     razorpayMode: RAZORPAY_KEY_ID.startsWith('rzp_live_') ? 'live' : 'test',
     geminiConfigured: Boolean(ai),
+    adminDeleteBackendConfigured: isServiceAccountConfigured(),
   });
 });
 
@@ -476,6 +482,45 @@ app.post('/api/admin/users/block', async (req: Request, res: Response) => {
     authDisabledViaAdminSdk: false,
     note: 'Firestore user status updated by admin rules. Deploy Cloud Function adminSetUserAccountStatus to also disable Firebase Auth sign-in tokens server-side.',
   });
+});
+
+// Spark-tier compatible Permanent User Deletion endpoint (requires FIREBASE_SERVICE_ACCOUNT_JSON or GOOGLE_APPLICATION_CREDENTIALS)
+const deleteUserSchema = z.object({
+  targetUid: z.string().min(4).max(128),
+  reason: z.string().trim().min(3).max(400),
+});
+
+app.post('/api/admin/users/delete', async (req: Request, res: Response) => {
+  const verifiedUser = await verifyFirebaseIdToken(req);
+  if (!verifiedUser) {
+    res.status(401).json({ error: 'Valid Firebase administrator authentication token required.' });
+    return;
+  }
+
+  const parsed = deleteUserSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Provide a valid target UID and deletion reason (3–400 characters).' });
+    return;
+  }
+
+  try {
+    const result = await deleteUserAccountWithServiceAccount({
+      callerUid: verifiedUser.uid,
+      callerEmail: verifiedUser.email || 'admin',
+      targetUid: parsed.data.targetUid,
+      reason: parsed.data.reason,
+    });
+    res.status(200).json(result);
+  } catch (err) {
+    if (err instanceof AdminDeleteHttpError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    console.error('[admin-delete] Unexpected error:', err instanceof Error ? err.message : 'unknown');
+    res.status(500).json({
+      error: 'Unexpected server error while deleting account. No success was recorded; check server logs.',
+    });
+  }
 });
 
 async function startServer() {

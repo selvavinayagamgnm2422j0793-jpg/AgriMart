@@ -1672,6 +1672,50 @@ export async function adminDeleteUserAccount(
   if (cleanReason.length < 3) {
     throw new Error('Please provide a reason for deletion (at least 3 characters).');
   }
+
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Please sign in as an administrator before deleting an account.');
+  }
+
+  // 1) Try Spark-tier compatible Express/Node backend endpoint first
+  let serverFallbackReason = '';
+  try {
+    const idToken = await currentUser.getIdToken(true);
+    const resp = await fetch('/api/admin/users/delete', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ targetUid, reason: cleanReason.slice(0, 400) }),
+    });
+    const payload = (await resp.json().catch(() => null)) as
+      | (AdminDeleteUserResult & { error?: string })
+      | null;
+
+    if (resp.ok && payload?.ok && payload.deletedFromAuth && payload.deletedFromFirestore) {
+      return payload;
+    }
+    if (resp.status !== 503 && resp.status !== 404) {
+      throw new Error(
+        payload?.error || `Account deletion rejected by server (HTTP ${resp.status}).`
+      );
+    }
+    serverFallbackReason = payload?.error || 'Server service account is not configured.';
+  } catch (err) {
+    // Re-throw explicit validation/permission/conflict errors from /api/admin/users/delete
+    if (
+      err instanceof Error &&
+      !err.message.toLowerCase().includes('failed to fetch') &&
+      !err.message.toLowerCase().includes('networkerror')
+    ) {
+      throw err;
+    }
+    serverFallbackReason = 'Server API endpoint is unreachable.';
+  }
+
+  // 2) Fall back to deployed 2nd-gen Firebase Cloud Function (`asia-south1`)
   const callable = httpsCallable<
     { targetUid: string; reason: string },
     AdminDeleteUserResult
@@ -1686,12 +1730,20 @@ export async function adminDeleteUserAccount(
   } catch (err) {
     const code = (err as { code?: string } | null)?.code || '';
     const message = err instanceof Error ? err.message : 'Permanent account deletion failed.';
-    if (code === 'functions/not-found' || code === 'functions/unavailable' || message.toLowerCase().includes('cors')) {
+    const lower = message.toLowerCase();
+    if (
+      code === 'functions/not-found' ||
+      code === 'functions/unavailable' ||
+      code === 'functions/internal' ||
+      lower === 'internal' ||
+      lower.includes('cors') ||
+      lower.includes('404')
+    ) {
       throw new Error(
-        'Permanent deletion requires deploying the Firebase Cloud Function "adminDeleteUserAccount" (Blaze plan + Firebase Admin SDK). No account data was deleted.'
+        'Permanent account deletion backend is not active yet. Neither Firebase Cloud Function "adminDeleteUserAccount" (project tangential-yew-pdrm3, region asia-south1 — requires Blaze plan) nor server env FIREBASE_SERVICE_ACCOUNT_JSON (Spark-tier alternative) is configured. No account data was deleted.'
       );
     }
-    throw new Error(message);
+    throw new Error(serverFallbackReason && lower === 'unknown' ? serverFallbackReason : message);
   }
 }
 
