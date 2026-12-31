@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'framer-motion';
-import { Loader2, ShieldCheck } from 'lucide-react';
+import { ExternalLink, Loader2, ShieldCheck, Truck } from 'lucide-react';
 import { AiAssistantDrawer } from './components/AiAssistantDrawer';
 import { CartDrawer } from './components/CartDrawer';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -14,13 +14,13 @@ import { AdminDashboard } from './pages/AdminDashboard';
 import { CatalogPage } from './pages/CatalogPage';
 import { CheckoutPage } from './pages/CheckoutPage';
 import { CustomerDashboard } from './pages/CustomerDashboard';
-import { DeliveryDashboard } from './pages/DeliveryDashboard';
 import { FarmerDashboard } from './pages/FarmerDashboard';
 import { HomePage } from './pages/HomePage';
 import { LoginPage } from './pages/LoginPage';
 import { ProductDetailPage } from './pages/ProductDetailPage';
 import { RegisterPage } from './pages/RegisterPage';
 import { StorePage } from './pages/StorePage';
+import { EXTERNAL_DELIVERY_APP_URL } from './services/deliveryService';
 import {
   getDashboardRouteForRole,
   pathToRoute,
@@ -29,7 +29,53 @@ import {
   type UserRole,
 } from './types';
 
-const PROTECTED_PAGES = new Set<UserRole>(['admin', 'farmer', 'customer', 'delivery']);
+const PROTECTED_PAGES = new Set<UserRole>(['admin', 'farmer', 'customer']);
+
+function DeliveryPortalRedirect({ onBackHome }: { onBackHome: () => void }) {
+  useEffect(() => {
+    try {
+      if (window.self === window.top) {
+        window.location.replace(EXTERNAL_DELIVERY_APP_URL);
+      }
+    } catch {
+      // Running inside a cross-origin iframe; show clickable handoff card
+    }
+  }, []);
+
+  return (
+    <main className="min-h-[calc(100vh-140px)] flex items-center justify-center px-4 py-12 bg-canvas-50">
+      <div className="max-w-lg w-full bg-white border border-border-hairline rounded-2xl p-8 text-center space-y-5 shadow-xs">
+        <div className="w-14 h-14 rounded-2xl bg-fresh-50 text-forest-900 flex items-center justify-center mx-auto border border-mint-200">
+          <Truck className="w-7 h-7" />
+        </div>
+        <h1 className="font-display text-2xl font-bold text-forest-900">
+          Delivery Agent Portal
+        </h1>
+        <p className="text-sm text-charcoal-600 leading-relaxed">
+          Delivery agents register, sign in, accept orders, and update live delivery progress exclusively through the dedicated Uzhavan Direct Delivery website. All existing delivery agent accounts remain active and preserved.
+        </p>
+        <div className="flex flex-col sm:flex-row gap-3 justify-center pt-1">
+          <a
+            href={EXTERNAL_DELIVERY_APP_URL}
+            target="_top"
+            rel="noopener noreferrer"
+            className="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-forest-900 hover:bg-forest-800 text-white text-sm font-semibold"
+          >
+            Continue to Delivery Website
+            <ExternalLink className="w-4 h-4" />
+          </a>
+          <button
+            type="button"
+            onClick={onBackHome}
+            className="px-5 py-3 rounded-xl border border-border-hairline bg-white hover:bg-canvas-50 text-charcoal-900 text-sm font-semibold cursor-pointer"
+          >
+            Back to AgriMart
+          </button>
+        </div>
+      </div>
+    </main>
+  );
+}
 
 function AuthGateScreen({
   message,
@@ -192,6 +238,7 @@ function AgriMartShell() {
         return (
           <RegisterPage
             initialRole={route.roleType}
+            redirectToDelivery={route.redirectToDelivery}
             navigate={navigate}
           />
         );
@@ -200,7 +247,7 @@ function AgriMartShell() {
       case 'farmer':
         return <FarmerDashboard initialTab={route.tab} navigate={navigate} />;
       case 'delivery':
-        return <DeliveryDashboard key={route.tab || 'requests'} initialTab={route.tab} navigate={navigate} />;
+        return <DeliveryPortalRedirect onBackHome={() => navigate({ page: 'home' })} />;
       case 'admin':
         return <AdminDashboard key={route.tab || 'overview'} initialTab={route.tab} navigate={navigate} />;
       default:

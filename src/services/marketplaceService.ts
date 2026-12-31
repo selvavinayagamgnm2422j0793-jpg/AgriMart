@@ -1236,8 +1236,9 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
 
         // Automatically create a shared deliveryRequest for eligible approved partners
         // Strictly only for COD or verified paid orders (never failed or cancelled payments)
+        // Deterministic ID guarantees 1:1 idempotency per farmer sellerOrder across retries/triggers
         if (input.paymentMethod === 'cod' || input.paymentStatus === 'paid') {
-          const reqId = makeSafeId('dreq');
+          const reqId = `dreq_${s.sellerOrderId}`;
           const perStoreDeliveryFee = Number(
             (shippingFee / Math.max(1, preparedSellerWrites.length)).toFixed(2)
           );
@@ -1271,7 +1272,7 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
           });
 
           // Initial immutable tracking timeline event: Order Placed
-          tx.set(doc(db, 'trackingEvents', makeSafeId('trk')), {
+          tx.set(doc(db, 'trackingEvents', `trk_${s.sellerOrderId}_order_placed`), {
             orderId: mainOrderId,
             sellerOrderId: s.sellerOrderId,
             requestId: reqId,
@@ -1285,8 +1286,9 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
             timestamp: serverTimestamp(),
           });
 
-          if (input.paymentStatus === 'paid') {
-            tx.set(doc(db, 'trackingEvents', makeSafeId('trk')), {
+          // Step 2: Payment Confirmed (online) or COD Confirmed
+          if (input.paymentStatus === 'paid' || input.paymentMethod === 'cod') {
+            tx.set(doc(db, 'trackingEvents', `trk_${s.sellerOrderId}_payment_confirmed`), {
               orderId: mainOrderId,
               sellerOrderId: s.sellerOrderId,
               requestId: reqId,
@@ -1294,9 +1296,12 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
               sellerId: s.sellerId,
               assignedPartnerId: null,
               status: 'payment_confirmed',
-              note: input.verifiedOnServer
-                ? 'Online payment verified via Razorpay.'
-                : 'Payment confirmed.',
+              note:
+                input.paymentMethod === 'cod'
+                  ? 'Cash on Delivery confirmed.'
+                  : input.verifiedOnServer
+                    ? 'Online payment verified via Razorpay.'
+                    : 'Payment confirmed.',
               updatedBy: input.customerId,
               location: null,
               timestamp: serverTimestamp(),

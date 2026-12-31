@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ArrowLeft,
   CheckCircle2,
+  ExternalLink,
   Eye,
   EyeOff,
   Loader2,
@@ -20,8 +21,8 @@ import {
   savePendingRegistration,
   type SelfRegisterRole,
 } from '../lib/pendingRegistration';
+import { EXTERNAL_DELIVERY_APP_URL } from '../services/deliveryService';
 import {
-  submitDeliveryPartnerApplication,
   submitFarmerApplication,
   uploadFileToStorage,
 } from '../services/marketplaceService';
@@ -29,10 +30,15 @@ import type { AppRoute } from '../types';
 
 interface RegisterPageProps {
   initialRole?: SelfRegisterRole;
+  redirectToDelivery?: boolean;
   navigate: (next: AppRoute, replace?: boolean) => void;
 }
 
-export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPageProps) {
+export function RegisterPage({
+  initialRole = 'customer',
+  redirectToDelivery = false,
+  navigate,
+}: RegisterPageProps) {
   const { registerRoleWithEmail, registerRoleWithGoogle, logout } = useAuth();
   const { pushToast } = useMarketplace();
   const [roleType, setRoleType] = useState<SelfRegisterRole>(() =>
@@ -59,10 +65,19 @@ export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPag
   const [farmType, setFarmType] = useState(FARM_TYPES[0]);
   const [docFile, setDocFile] = useState<File | null>(null);
 
-  // Delivery fields
-  const [vehicleType, setVehicleType] = useState('Electric Two-Wheeler');
-
   const districts = getDistrictsForState(state);
+
+  // Redirect `/register?role=delivery` to the dedicated Delivery Agent website
+  useEffect(() => {
+    if (!redirectToDelivery) return;
+    try {
+      if (window.self === window.top) {
+        window.location.replace(EXTERNAL_DELIVERY_APP_URL);
+      }
+    } catch {
+      // Embedded preview iframe; display clickable handoff screen below
+    }
+  }, [redirectToDelivery]);
 
   // Keep selected role synchronized with URL query parameter (`?role=...`)
   useEffect(() => {
@@ -118,12 +133,6 @@ export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPag
       }
       if (mode === 'google' && cleanPhone.length > 0 && cleanPhone.length < 7) {
         return 'Please enter a valid mobile number (at least 7 digits).';
-      }
-    }
-
-    if (targetRole === 'delivery') {
-      if (mode === 'google' && cleanPhone.length < 7) {
-        return 'Please enter your mobile number (at least 7 digits) before registering as a Delivery Partner.';
       }
     }
 
@@ -191,24 +200,6 @@ export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPag
           documentUrl,
         });
         clearPendingRegistration(p.email);
-      } else if (validatedRole === 'delivery') {
-        const safePhone = (phone.trim() || p.phone || '').trim();
-        savePendingRegistration({
-          uid: p.uid,
-          email: p.email,
-          fullName: fullName.trim() || p.fullName,
-          phone: safePhone,
-          role: 'delivery',
-          delivery: { vehicleType, state, district },
-        });
-        await submitDeliveryPartnerApplication(p.uid, {
-          fullName: fullName.trim() || p.fullName,
-          phone: safePhone,
-          vehicleType,
-          state,
-          district,
-        });
-        clearPendingRegistration(p.email);
       }
 
       // Send all users through the same common login page after registration
@@ -216,9 +207,7 @@ export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPag
       setCompletedMsg(
         validatedRole === 'farmer'
           ? 'Your Farmer account application has been created and is pending Admin approval. Sign in on the common login page to view your status.'
-          : validatedRole === 'delivery'
-            ? 'Your Delivery Partner account application has been created and is pending Admin approval. Sign in on the common login page to view your status.'
-            : 'Your Customer account is ready. Please sign in on the common login page.'
+          : 'Your Customer account is ready. Please sign in on the common login page.'
       );
       pushToast('Registration submitted successfully.', 'success');
     } catch (err) {
@@ -255,11 +244,6 @@ export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPag
           }
         : undefined;
 
-    const deliveryDetails =
-      validatedRole === 'delivery'
-        ? { vehicleType, state, district }
-        : undefined;
-
     setLoading(true);
     try {
       const { user, needsEmailVerification } = await registerRoleWithEmail(
@@ -268,43 +252,32 @@ export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPag
         password,
         phone,
         validatedRole,
-        { farmer: farmerDetails, delivery: deliveryDetails }
+        { farmer: farmerDetails }
       );
 
-      if (!needsEmailVerification) {
-        if (validatedRole === 'farmer' && farmerDetails) {
-          let documentUrl: string | undefined;
-          if (docFile) {
-            try {
-              documentUrl = await uploadFileToStorage('verifications', user.uid, docFile);
-            } catch {
-              // optional
-            }
+      if (!needsEmailVerification && validatedRole === 'farmer' && farmerDetails) {
+        let documentUrl: string | undefined;
+        if (docFile) {
+          try {
+            documentUrl = await uploadFileToStorage('verifications', user.uid, docFile);
+          } catch {
+            // optional
           }
-          await submitFarmerApplication(user.uid, email.trim().toLowerCase(), {
-            fullName: fullName.trim(),
-            mobile: phone.trim(),
-            farmName: farmerDetails.farmName,
-            farmAddress: farmerDetails.farmAddress,
-            state,
-            district,
-            village: farmerDetails.village,
-            pinCode: farmerDetails.pinCode,
-            farmType,
-            documentName: docFile?.name,
-            documentUrl,
-          });
-          clearPendingRegistration(email);
-        } else if (validatedRole === 'delivery' && deliveryDetails) {
-          await submitDeliveryPartnerApplication(user.uid, {
-            fullName: fullName.trim(),
-            phone: phone.trim(),
-            vehicleType,
-            state,
-            district,
-          });
-          clearPendingRegistration(email);
         }
+        await submitFarmerApplication(user.uid, email.trim().toLowerCase(), {
+          fullName: fullName.trim(),
+          mobile: phone.trim(),
+          farmName: farmerDetails.farmName,
+          farmAddress: farmerDetails.farmAddress,
+          state,
+          district,
+          village: farmerDetails.village,
+          pinCode: farmerDetails.pinCode,
+          farmType,
+          documentName: docFile?.name,
+          documentUrl,
+        });
+        clearPendingRegistration(email);
       }
 
       // Sign out so every user authenticates through the single common login page
@@ -313,14 +286,10 @@ export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPag
         needsEmailVerification
           ? validatedRole === 'farmer'
             ? 'Farmer account created! A verification email has been sent to your inbox. Once you verify your email and sign in, your farm application will be submitted for Admin approval automatically.'
-            : validatedRole === 'delivery'
-              ? 'Delivery Partner account created! A verification email has been sent to your inbox. Once you verify your email and sign in, your application will be submitted for Admin approval automatically.'
-              : 'Account created! A verification email has been sent to your inbox. Please verify your email, then sign in through the common login page.'
+            : 'Account created! A verification email has been sent to your inbox. Please verify your email, then sign in through the common login page.'
           : validatedRole === 'farmer'
             ? 'Farmer application submitted for Admin review. Sign in on the common login page to track verification.'
-            : validatedRole === 'delivery'
-              ? 'Delivery partner application submitted for Admin review. Sign in on the common login page.'
-              : 'Account created! Sign in on the common login page to start shopping.'
+            : 'Account created! Sign in on the common login page to start shopping.'
       );
       pushToast('Account created successfully.', 'success');
     } catch (err) {
@@ -353,6 +322,42 @@ export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPag
     );
   }
 
+  if (redirectToDelivery) {
+    return (
+      <main className="min-h-[calc(100vh-140px)] flex items-center justify-center px-4 py-12 bg-canvas-50">
+        <div className="max-w-lg w-full bg-white border border-border-hairline rounded-2xl p-8 text-center space-y-5 shadow-xs">
+          <div className="w-14 h-14 rounded-2xl bg-fresh-50 text-forest-900 flex items-center justify-center mx-auto border border-mint-200">
+            <Truck className="w-7 h-7" />
+          </div>
+          <h1 className="font-display text-2xl font-bold text-charcoal-900">
+            Delivery Agent Registration Has Moved
+          </h1>
+          <p className="text-sm text-charcoal-600 leading-relaxed">
+            Delivery Agents register and sign in exclusively through the dedicated Uzhavan Direct Delivery website. Please continue there to create or access your delivery agent account.
+          </p>
+          <div className="flex flex-col sm:flex-row gap-3 justify-center pt-1">
+            <a
+              href={EXTERNAL_DELIVERY_APP_URL}
+              target="_top"
+              rel="noopener noreferrer"
+              className="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-forest-900 hover:bg-forest-800 text-white text-sm font-semibold"
+            >
+              Open Delivery Agent Website
+              <ExternalLink className="w-4 h-4" />
+            </a>
+            <button
+              type="button"
+              onClick={() => navigate({ page: 'register', roleType: 'customer' }, true)}
+              className="px-5 py-3 rounded-xl border border-border-hairline bg-white hover:bg-canvas-50 text-charcoal-900 text-sm font-semibold cursor-pointer"
+            >
+              Register as Customer / Farmer
+            </button>
+          </div>
+        </div>
+      </main>
+    );
+  }
+
   return (
     <main className="max-w-4xl mx-auto px-4 lg:px-6 py-10">
       <button
@@ -370,16 +375,15 @@ export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPag
             Create an AgriMart Account
           </h1>
           <p className="text-sm text-charcoal-500 mt-1">
-            Choose an account type below. After registration, all users sign in via the same common login page. Admin accounts cannot be self-registered.
+            Choose Customer or Farmer / Seller below. After registration, sign in via the common login page. Admin accounts cannot be self-registered.
           </p>
         </div>
 
-        {/* Account Type Selector (strictly NO Admin option) */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        {/* Account Type Selector (strictly Customer and Farmer / Seller — NO Delivery Partner or Admin) */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {[
             { id: 'customer', label: 'Customer', desc: 'Buy fresh produce directly', Icon: User },
             { id: 'farmer', label: 'Farmer / Seller', desc: 'Sell harvests & manage store', Icon: Sprout },
-            { id: 'delivery', label: 'Delivery Partner', desc: 'Fulfill local farm pickups', Icon: Truck },
           ].map(({ id, label, desc, Icon }) => (
             <button
               key={id}
@@ -479,28 +483,6 @@ export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPag
             </div>
           )}
 
-          {roleType === 'delivery' && (
-            <div className="space-y-4 pt-4 border-t border-border-hairline">
-              <h2 className="font-display text-sm font-bold text-forest-900">
-                Delivery Region & Vehicle (Admin approval required)
-              </h2>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <select value={vehicleType} onChange={(e) => setVehicleType(e.target.value)} className="px-3.5 py-2.5 rounded-lg border border-border-hairline text-sm bg-white">
-                  <option value="Electric Two-Wheeler">Electric Two-Wheeler</option>
-                  <option value="Motorbike">Motorbike</option>
-                  <option value="Cargo Auto / 3-Wheeler">Cargo Auto / 3-Wheeler</option>
-                  <option value="Mini Truck / Van">Mini Truck / Van</option>
-                </select>
-                <select value={state} onChange={(e) => handleStateChange(e.target.value)} className="px-3.5 py-2.5 rounded-lg border border-border-hairline text-sm bg-white">
-                  {INDIAN_STATES.map((st) => <option key={st} value={st}>{st}</option>)}
-                </select>
-                <select value={district} onChange={(e) => setDistrict(e.target.value)} className="px-3.5 py-2.5 rounded-lg border border-border-hairline text-sm bg-white">
-                  {districts.map((d) => <option key={d} value={d}>{d}</option>)}
-                </select>
-              </div>
-            </div>
-          )}
-
           <div className="flex flex-col sm:flex-row gap-3 pt-2">
             <button
               type="submit"
@@ -508,7 +490,7 @@ export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPag
               className="flex-1 py-3 rounded-lg bg-forest-900 hover:bg-forest-800 text-white text-sm font-semibold cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-2"
             >
               {loading && <Loader2 className="w-4 h-4 animate-spin" />}
-              Create {roleType === 'farmer' ? 'Farmer' : roleType === 'delivery' ? 'Delivery Partner' : 'Customer'} Account
+              Create {roleType === 'farmer' ? 'Farmer' : 'Customer'} Account
             </button>
 
             <button
@@ -522,16 +504,30 @@ export function RegisterPage({ initialRole = 'customer', navigate }: RegisterPag
           </div>
         </form>
 
-        <p className="text-center text-sm text-charcoal-500 pt-2 border-t border-border-hairline">
-          Already have an account?{' '}
-          <button
-            type="button"
-            onClick={() => navigate({ page: 'login' })}
-            className="font-semibold text-forest-900 hover:underline cursor-pointer"
-          >
-            Sign in on common login page
-          </button>
-        </p>
+        <div className="pt-4 border-t border-border-hairline space-y-2.5 text-center">
+          <p className="text-sm text-charcoal-500">
+            Already have an account?{' '}
+            <button
+              type="button"
+              onClick={() => navigate({ page: 'login' })}
+              className="font-semibold text-forest-900 hover:underline cursor-pointer"
+            >
+              Sign in on common login page
+            </button>
+          </p>
+          <p className="text-xs text-charcoal-500">
+            Want to deliver farm orders?{' '}
+            <a
+              href={EXTERNAL_DELIVERY_APP_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-semibold text-forest-900 hover:underline inline-flex items-center gap-1"
+            >
+              Register on the Delivery Agent Website
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          </p>
+        </div>
       </div>
     </main>
   );

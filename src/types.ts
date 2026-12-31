@@ -544,7 +544,7 @@ export type AppRoute =
   | { page: 'store'; storeId: string }
   | { page: 'checkout' }
   | { page: 'login'; redirectNotice?: string }
-  | { page: 'register'; roleType?: 'customer' | 'farmer' | 'delivery' }
+  | { page: 'register'; roleType?: 'customer' | 'farmer'; redirectToDelivery?: boolean }
   | { page: 'customer'; tab?: string }
   | { page: 'farmer'; tab?: string }
   | { page: 'delivery'; tab?: string }
@@ -618,10 +618,17 @@ export function pathToRoute(pathname: string, search = ''): AppRoute {
   if (clean === '/') return { page: 'home' };
   if (clean === '/login') return { page: 'login' };
   if (clean === '/register') {
-    const r = params.get('role');
+    const r = (params.get('role') || '').trim().toLowerCase();
+    if (r === 'delivery') {
+      return {
+        page: 'register',
+        roleType: 'customer',
+        redirectToDelivery: true,
+      };
+    }
     return {
       page: 'register',
-      roleType: r === 'farmer' || r === 'delivery' || r === 'customer' ? r : 'customer',
+      roleType: r === 'farmer' ? 'farmer' : 'customer',
     };
   }
   if (clean === '/checkout') return { page: 'checkout' };

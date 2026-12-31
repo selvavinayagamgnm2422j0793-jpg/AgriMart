@@ -8,7 +8,7 @@ export const DATABASE_ID = 'ai-studio-f50a1f06-d37a-4df8-b60a-693e3c89fd7c';
 export const REGION = 'asia-south1';
 
 export const ALLOWED_ORIGINS_CSV = defineString('ALLOWED_ORIGINS_CSV', {
-  default: 'https://uzhavan-direct-delivery-web.vercel.app',
+  default: 'https://agrimart-gray.vercel.app,https://uzhavan-direct-delivery-web.vercel.app',
   description: 'Comma-separated list of allowed Vercel web origins for callable functions.',
 });
 

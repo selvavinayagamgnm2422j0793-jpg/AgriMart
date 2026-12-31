@@ -136,8 +136,17 @@ export const onOrderPaidCreateDeliveryRequest = onDocumentWritten(
         continue;
       }
 
-      // Deterministic ID prevents duplicates across retries
-      const reqId = makeDeterministicId('dreq', `${orderId}:${sellerOrderId}`);
+      // Deterministic ID matches client placeMultiVendorOrder to prevent duplicates across races/retries
+      const reqId = /^[a-zA-Z0-9_-]{1,120}$/.test(sellerOrderId)
+        ? `dreq_${sellerOrderId}`
+        : makeDeterministicId('dreq', `${orderId}:${sellerOrderId}`);
+      const orderPlacedEventId = /^[a-zA-Z0-9_-]{1,110}$/.test(sellerOrderId)
+        ? `trk_${sellerOrderId}_order_placed`
+        : makeDeterministicId('trk', `${reqId}:order_placed`);
+      const paymentConfirmedEventId = /^[a-zA-Z0-9_-]{1,105}$/.test(sellerOrderId)
+        ? `trk_${sellerOrderId}_payment_confirmed`
+        : makeDeterministicId('trk', `${reqId}:payment_confirmed`);
+
       let pickupDistrict = '';
       let pickupState = '';
       let pickupLine = storeName;
@@ -185,40 +194,37 @@ export const onOrderPaidCreateDeliveryRequest = onDocumentWritten(
         updatedAt: FieldValue.serverTimestamp(),
       });
 
-      batch.set(
-        db.collection('trackingEvents').doc(makeDeterministicId('trk', `${reqId}:order_placed`)),
-        {
+      batch.set(db.collection('trackingEvents').doc(orderPlacedEventId), {
+        orderId,
+        sellerOrderId,
+        requestId: reqId,
+        customerId,
+        sellerId,
+        assignedPartnerId: null,
+        status: 'order_placed',
+        note: `Order ${sellerOrderNumber} placed with ${storeName}.`,
+        updatedBy: 'system',
+        location: null,
+        timestamp: FieldValue.serverTimestamp(),
+      });
+
+      if (paymentStatus === 'paid' || paymentMethod === 'cod') {
+        batch.set(db.collection('trackingEvents').doc(paymentConfirmedEventId), {
           orderId,
           sellerOrderId,
           requestId: reqId,
           customerId,
           sellerId,
           assignedPartnerId: null,
-          status: 'order_placed',
-          note: `Order ${sellerOrderNumber} placed with ${storeName}.`,
+          status: 'payment_confirmed',
+          note:
+            paymentMethod === 'cod'
+              ? 'Cash on Delivery confirmed.'
+              : 'Payment verified on server.',
           updatedBy: 'system',
           location: null,
           timestamp: FieldValue.serverTimestamp(),
-        }
-      );
-
-      if (paymentStatus === 'paid') {
-        batch.set(
-          db.collection('trackingEvents').doc(makeDeterministicId('trk', `${reqId}:payment_confirmed`)),
-          {
-            orderId,
-            sellerOrderId,
-            requestId: reqId,
-            customerId,
-            sellerId,
-            assignedPartnerId: null,
-            status: 'payment_confirmed',
-            note: 'Payment verified on server.',
-            updatedBy: 'system',
-            location: null,
-            timestamp: FieldValue.serverTimestamp(),
-          }
-        );
+        });
       }
 
       await batch.commit();

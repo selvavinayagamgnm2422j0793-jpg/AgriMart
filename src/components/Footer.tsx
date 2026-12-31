@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { useMarketplace } from '../context/MarketplaceContext';
+import { EXTERNAL_DELIVERY_APP_URL } from '../services/deliveryService';
 import type { AppRoute } from '../types';
 import { BrandLogo } from './BrandLogo';
 
@@ -71,13 +72,14 @@ export function Footer({ navigate }: FooterProps) {
               </button>
             </li>
             <li>
-              <button
-                type="button"
-                onClick={() => navigate({ page: 'register', roleType: 'delivery' })}
-                className="hover:text-white transition-colors cursor-pointer"
+              <a
+                href={EXTERNAL_DELIVERY_APP_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="hover:text-white transition-colors"
               >
-                Join as Delivery Partner
-              </button>
+                Delivery Agent Portal ↗
+              </a>
             </li>
             <li>
               <button

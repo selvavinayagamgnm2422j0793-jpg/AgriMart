@@ -1,4 +1,4 @@
-export type SelfRegisterRole = 'customer' | 'farmer' | 'delivery';
+export type SelfRegisterRole = 'customer' | 'farmer';
 
 const STORAGE_KEY = 'agrimart_pending_registrations_v1';
 const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
@@ -14,12 +14,6 @@ export interface PendingFarmerDetails {
   documentName?: string;
 }
 
-export interface PendingDeliveryDetails {
-  vehicleType: string;
-  state: string;
-  district: string;
-}
-
 export interface PendingRegistration {
   uid?: string;
   email: string;
@@ -27,14 +21,17 @@ export interface PendingRegistration {
   phone: string;
   role: SelfRegisterRole;
   farmer?: PendingFarmerDetails;
-  delivery?: PendingDeliveryDetails;
   createdAtMs: number;
+}
+
+export function isDeliveryRoleParam(input: unknown): boolean {
+  return typeof input === 'string' && input.trim().toLowerCase() === 'delivery';
 }
 
 export function normalizeRegisterRole(input: unknown): SelfRegisterRole {
   const value = typeof input === 'string' ? input.trim().toLowerCase() : '';
-  if (value === 'farmer' || value === 'delivery' || value === 'customer') {
-    return value;
+  if (value === 'farmer') {
+    return 'farmer';
   }
   return 'customer';
 }
@@ -58,7 +55,7 @@ function readAll(): Record<string, PendingRegistration> {
       ) {
         continue;
       }
-      if (entry.role !== 'customer' && entry.role !== 'farmer' && entry.role !== 'delivery') {
+      if (entry.role !== 'customer' && entry.role !== 'farmer') {
         continue;
       }
       cleaned[k] = entry;
@@ -80,8 +77,8 @@ function writeAll(map: Record<string, PendingRegistration>): void {
 
 /**
  * Persists non-sensitive registration details (NEVER passwords) so that after
- * email verification, the user's exact selected role and farmer/delivery
- * application documents are written safely to the named Firestore database
+ * email verification, the user's exact selected role (customer or farmer) and
+ * farm application documents are written safely to the named Firestore database
  * without weakening Firestore Security Rules.
  */
 export function savePendingRegistration(
@@ -110,14 +107,6 @@ export function savePendingRegistration(
             documentName: data.farmer.documentName
               ? data.farmer.documentName.slice(0, 160)
               : undefined,
-          }
-        : undefined,
-    delivery:
-      safeRole === 'delivery' && data.delivery
-        ? {
-            vehicleType: data.delivery.vehicleType.trim().slice(0, 40),
-            state: data.delivery.state.trim().slice(0, 80),
-            district: data.delivery.district.trim().slice(0, 80),
           }
         : undefined,
     createdAtMs: Date.now(),

@@ -635,14 +635,16 @@ export function DeliveryDashboard({ initialTab = 'requests', navigate }: Deliver
         <section className="min-w-0 space-y-6">
           {!partner ? (
             <div className="p-6 rounded-xl bg-harvest-50 border border-harvest-400/40 text-sm text-charcoal-900 flex flex-wrap items-center justify-between gap-4">
-              <p>Complete your delivery partner onboarding profile to receive real-time delivery requests.</p>
-              <button
-                type="button"
-                onClick={() => navigate({ page: 'register', roleType: 'delivery' })}
-                className="px-4 py-2 rounded-lg bg-forest-900 text-white text-xs font-semibold cursor-pointer"
+              <p>Complete your delivery partner onboarding exclusively on the AgriMart Delivery Agent Portal.</p>
+              <a
+                href={EXTERNAL_DELIVERY_APP_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-4 py-2 rounded-lg bg-forest-900 text-white text-xs font-semibold inline-flex items-center gap-1.5"
               >
-                Complete Onboarding
-              </button>
+                Open Delivery Agent Portal
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
             </div>
           ) : (
             <div className={`p-4 rounded-xl border flex items-center gap-3 text-sm ${

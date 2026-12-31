@@ -1,5 +1,4 @@
 import { CheckCircle2, Clock, Lock, MapPin, Navigation, Phone, Truck, User } from 'lucide-react';
-import { useTranslation } from 'react-i18next';
 import { formatDeliveryStatusLabel } from '../services/deliveryService';
 import type { DeliveryRequest, Order, TrackingEvent } from '../types';
 
@@ -7,48 +6,73 @@ interface OrderTrackingTimelineProps {
   order: Order;
   request?: DeliveryRequest;
   events: TrackingEvent[];
+  deliveryFee?: number;
 }
 
-function getCompletedStepIndex(
+export interface TrackingStepDef {
+  key:
+    | 'order_placed'
+    | 'payment_confirmed'
+    | 'accepted'
+    | 'picked_up'
+    | 'out_for_delivery'
+    | 'delivered';
+  label: string;
+}
+
+export function buildSixTrackingSteps(order: Pick<Order, 'paymentMethod'>): TrackingStepDef[] {
+  return [
+    { key: 'order_placed', label: 'Order Placed' },
+    {
+      key: 'payment_confirmed',
+      label: order.paymentMethod === 'cod' ? 'COD Confirmed' : 'Payment Confirmed',
+    },
+    { key: 'accepted', label: 'Delivery Partner Assigned' },
+    { key: 'picked_up', label: 'Picked Up from Farmer' },
+    { key: 'out_for_delivery', label: 'Out for Delivery' },
+    { key: 'delivered', label: 'Delivered' },
+  ];
+}
+
+export function getSixStepActiveIndex(
   order: Order,
   request: DeliveryRequest | undefined,
-  events: TrackingEvent[],
-  stepKeys: string[]
+  events: TrackingEvent[]
 ): number {
   const status = request?.status || order.deliveryStatus || 'pending';
   const eventSet = new Set(events.map((e) => e.status));
 
-  const idxOf = (k: string) => Math.max(0, stepKeys.indexOf(k));
-
   if (status === 'delivered' || order.orderStatus === 'Delivered' || eventSet.has('delivered')) {
-    return idxOf('delivered');
+    return 5;
   }
   if (
     status === 'out_for_delivery' ||
     order.orderStatus === 'Out for Delivery' ||
     eventSet.has('out_for_delivery')
   ) {
-    return idxOf('out_for_delivery');
+    return 4;
   }
   if (status === 'picked_up' || order.orderStatus === 'Picked Up' || eventSet.has('picked_up')) {
-    return idxOf('picked_up');
+    return 3;
   }
   if (
     status === 'accepted' ||
     status === 'pickup_confirmed' ||
     Boolean(request?.assignedPartnerId || order.assignedPartnerId) ||
-    eventSet.has('accepted')
+    eventSet.has('accepted') ||
+    eventSet.has('pickup_confirmed')
   ) {
-    return idxOf('accepted');
-  }
-  if (order.orderStatus === 'Confirmed' || order.orderStatus === 'Processing' || order.orderStatus === 'Ready for Pickup') {
-    return idxOf('order_confirmed');
+    return 2;
   }
   if (
+    order.paymentMethod === 'cod' ||
     order.paymentStatus === 'paid' ||
-    eventSet.has('payment_confirmed')
+    eventSet.has('payment_confirmed') ||
+    order.orderStatus === 'Confirmed' ||
+    order.orderStatus === 'Processing' ||
+    order.orderStatus === 'Ready for Pickup'
   ) {
-    return idxOf('payment_confirmed');
+    return 1;
   }
   return 0;
 }
@@ -63,39 +87,32 @@ function formatEventTime(ts?: { seconds: number } | null): string {
   });
 }
 
-export function OrderTrackingTimeline({ order, request, events }: OrderTrackingTimelineProps) {
-  const { t } = useTranslation();
+export function OrderTrackingTimeline({
+  order,
+  request,
+  events,
+  deliveryFee,
+}: OrderTrackingTimelineProps) {
   const partnerName = request?.assignedPartnerName || order.assignedPartnerName;
   const partnerPhone = request?.assignedPartnerPhone || order.assignedPartnerPhone;
   const currentStatus = request?.status || order.deliveryStatus || 'pending';
   const isCancelled = currentStatus === 'cancelled' || order.orderStatus === 'Cancelled';
   const estimatedDate = request?.estimatedDeliveryDate || order.estimatedDeliveryDate;
   const liveLocation = request?.liveLocation;
+  const resolvedFee =
+    typeof deliveryFee === 'number'
+      ? deliveryFee
+      : typeof request?.deliveryFee === 'number'
+        ? request.deliveryFee
+        : undefined;
 
-  const includePaymentStep = order.paymentMethod === 'razorpay' || order.paymentStatus === 'paid';
-  const steps = [
-    { key: 'order_placed', label: t('stagePlaced') },
-    ...(includePaymentStep ? [{ key: 'payment_confirmed', label: t('stagePayment') }] : []),
-    { key: 'order_confirmed', label: t('stageConfirmed') },
-    { key: 'accepted', label: t('stageAssigned') },
-    { key: 'picked_up', label: t('stagePickedUp') },
-    { key: 'out_for_delivery', label: t('stageOutForDelivery') },
-    { key: 'delivered', label: t('stageDelivered') },
-  ];
-
-  const activeStepIndex = isCancelled
-    ? -1
-    : getCompletedStepIndex(
-        order,
-        request,
-        events,
-        steps.map((s) => s.key)
-      );
+  const steps = buildSixTrackingSteps(order);
+  const activeStepIndex = isCancelled ? -1 : getSixStepActiveIndex(order, request, events);
 
   return (
     <div className="bg-fresh-50/70 border border-mint-200 rounded-xl p-4 sm:p-5 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-xs font-semibold text-forest-900">
+        <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-forest-900">
           <Truck className="w-4 h-4 text-leaf-700" />
           <span>Live Delivery Status:</span>
           <span className={isCancelled ? 'text-red-700' : 'text-leaf-700'}>
@@ -106,12 +123,22 @@ export function OrderTrackingTimeline({ order, request, events }: OrderTrackingT
             Read-only
           </span>
         </div>
-        {estimatedDate && (
-          <p className="text-xs text-charcoal-700 inline-flex items-center gap-1">
-            <Clock className="w-3.5 h-3.5 text-forest-900" />
-            Est. delivery: <strong>{estimatedDate}</strong>
-          </p>
-        )}
+        <div className="flex flex-wrap items-center gap-3 text-xs text-charcoal-700">
+          {typeof resolvedFee === 'number' && (
+            <span>
+              Delivery Charge:{' '}
+              <strong className="text-forest-900 tabular-nums">
+                {resolvedFee === 0 ? 'Free' : `₹${resolvedFee.toFixed(2)}`}
+              </strong>
+            </span>
+          )}
+          {estimatedDate && (
+            <p className="inline-flex items-center gap-1">
+              <Clock className="w-3.5 h-3.5 text-forest-900" />
+              Est. delivery: <strong>{estimatedDate}</strong>
+            </p>
+          )}
+        </div>
       </div>
 
       {/* Assigned Partner Details (view-only) */}
@@ -160,13 +187,9 @@ export function OrderTrackingTimeline({ order, request, events }: OrderTrackingT
         </div>
       )}
 
-      {/* 7-Step View-Only Order Tracking Timeline */}
+      {/* 6-Step View-Only Order Tracking Timeline */}
       {!isCancelled && (
-        <ol
-          className={`grid grid-cols-2 sm:grid-cols-4 ${
-            steps.length === 7 ? 'lg:grid-cols-7' : 'lg:grid-cols-6'
-          } gap-2 pt-1`}
-        >
+        <ol className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-1">
           {steps.map((step, idx) => {
             const done = idx <= activeStepIndex;
             const current = idx === activeStepIndex;
@@ -175,6 +198,15 @@ export function OrderTrackingTimeline({ order, request, events }: OrderTrackingT
                 ev.status === step.key ||
                 (step.key === 'accepted' && ev.status === 'pickup_confirmed')
             );
+            const fallbackTimestamp =
+              step.key === 'order_placed'
+                ? order.createdAt
+                : step.key === 'payment_confirmed' &&
+                    (order.paymentMethod === 'cod' || order.paymentStatus === 'paid')
+                  ? order.createdAt
+                  : undefined;
+            const displayTime = formatEventTime(matchedEvent?.timestamp || fallbackTimestamp);
+
             return (
               <li
                 key={step.key}
@@ -195,13 +227,13 @@ export function OrderTrackingTimeline({ order, request, events }: OrderTrackingT
                   <span className="text-[10px] font-semibold">Step {idx + 1}</span>
                 </div>
                 <p className="text-[11px] font-semibold leading-tight">{step.label}</p>
-                {matchedEvent?.timestamp && (
+                {displayTime && (
                   <p
                     className={`text-[10px] mt-1 ${
                       current ? 'text-mint-100/80' : 'text-charcoal-500'
                     }`}
                   >
-                    {formatEventTime(matchedEvent.timestamp)}
+                    {displayTime}
                   </p>
                 )}
               </li>
@@ -216,13 +248,20 @@ export function OrderTrackingTimeline({ order, request, events }: OrderTrackingT
           <p className="text-[11px] font-semibold text-forest-900">Tracking Updates</p>
           <ul className="space-y-1">
             {events.slice(-6).reverse().map((ev) => (
-              <li key={ev.id} className="flex flex-wrap items-baseline justify-between gap-2 text-[11px] text-charcoal-700">
+              <li
+                key={ev.id}
+                className="flex flex-wrap items-baseline justify-between gap-2 text-[11px] text-charcoal-700"
+              >
                 <span>
-                  <strong className="text-forest-900 capitalize">{ev.status.replace(/_/g, ' ')}</strong>
+                  <strong className="text-forest-900 capitalize">
+                    {ev.status.replace(/_/g, ' ')}
+                  </strong>
                   {' — '}
                   {ev.note}
                 </span>
-                <span className="text-charcoal-500 tabular-nums">{formatEventTime(ev.timestamp)}</span>
+                <span className="text-charcoal-500 tabular-nums">
+                  {formatEventTime(ev.timestamp)}
+                </span>
               </li>
             ))}
           </ul>

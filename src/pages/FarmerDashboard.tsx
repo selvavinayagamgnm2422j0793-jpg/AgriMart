@@ -1071,6 +1071,23 @@ export function FarmerDashboard({ initialTab, navigate }: FarmerDashboardProps) 
                           ))}
                         </ul>
 
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#174D32]/75 bg-[#F4F8F2] border border-[#174D32]/10 rounded-xl px-3 py-2">
+                          <span>
+                            Tracking:{' '}
+                            <strong className="font-mono text-[#174D32]">
+                              {so.trackingCode || 'Pending'}
+                            </strong>
+                          </span>
+                          <span>
+                            Delivery Partner:{' '}
+                            <strong className="text-[#174D32]">
+                              {so.deliveryPartnerName
+                                ? `${so.deliveryPartnerName}${so.deliveryPartnerPhone ? ` (${so.deliveryPartnerPhone})` : ''}`
+                                : 'Awaiting assignment'}
+                            </strong>
+                          </span>
+                        </div>
+
                         <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-[#174D32]/10">
                           <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-[#DCEED8] text-[#174D32] text-xs font-bold">
                             Status: {so.status}

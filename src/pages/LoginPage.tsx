@@ -15,6 +15,7 @@ import { useAuth } from '../context/AuthContext';
 import { useMarketplace } from '../context/MarketplaceContext';
 import { formatFirebaseAuthError } from '../lib/authErrors';
 import type { SelfRegisterRole } from '../lib/pendingRegistration';
+import { EXTERNAL_DELIVERY_APP_URL } from '../services/deliveryService';
 import { getDashboardRouteForRole, type AppRoute } from '../types';
 
 interface LoginPageProps {
@@ -62,7 +63,6 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
   const [recoveryVillage, setRecoveryVillage] = useState('');
   const [recoveryPinCode, setRecoveryPinCode] = useState('');
   const [recoveryFarmType, setRecoveryFarmType] = useState(FARM_TYPES[0]);
-  const [recoveryVehicle, setRecoveryVehicle] = useState('Electric Two-Wheeler');
 
   const recoveryDistricts = getDistrictsForState(recoveryState);
 
@@ -104,6 +104,13 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
         setError('Unable to verify your account profile. Please try again.');
         return;
       }
+      if (profile.role === 'delivery') {
+        await logout();
+        setError(
+          `Delivery Agent accounts sign in exclusively on the dedicated Delivery Agent website: ${EXTERNAL_DELIVERY_APP_URL}`
+        );
+        return;
+      }
       pushToast(`Welcome back, ${profile.fullName}`, 'success');
       navigate(getDashboardRouteForRole(profile.role), true);
     } catch (err) {
@@ -122,6 +129,13 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
       if (handleIssueFeedback(issue)) return;
       if (!profile) {
         setError('Unable to verify your account profile. Please try again.');
+        return;
+      }
+      if (profile.role === 'delivery') {
+        await logout();
+        setError(
+          `Delivery Agent accounts sign in exclusively on the dedicated Delivery Agent website: ${EXTERNAL_DELIVERY_APP_URL}`
+        );
         return;
       }
       pushToast(`Signed in as ${profile.fullName}`, 'success');
@@ -211,23 +225,13 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
                 farmType: recoveryFarmType,
               }
             : undefined,
-        delivery:
-          recoveryRole === 'delivery'
-            ? {
-                vehicleType: recoveryVehicle,
-                state: recoveryState,
-                district: recoveryDistrict,
-              }
-            : undefined,
       });
       if (handleIssueFeedback(res.issue)) return;
       setRecoveryOpen(false);
       pushToast(
         res.profile.role === 'farmer'
           ? 'Farmer profile submitted for Admin approval.'
-          : res.profile.role === 'delivery'
-            ? 'Delivery partner profile submitted for Admin approval.'
-            : `Welcome to AgriMart, ${res.profile.fullName}`,
+          : `Welcome to AgriMart, ${res.profile.fullName}`,
         'success'
       );
       navigate(getDashboardRouteForRole(res.profile.role), true);
@@ -380,11 +384,11 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
               <div>
                 <h3 className="text-sm font-bold text-charcoal-900">Complete Your AgriMart Profile</h3>
                 <p className="text-xs text-charcoal-600 mt-0.5">
-                  Verified email: <strong>{firebaseUser.email}</strong>. Select your role to finish registration. Farmers and Delivery Partners remain pending Admin approval.
+                  Verified email: <strong>{firebaseUser.email}</strong>. Select Customer or Farmer to finish registration. Farmers remain pending Admin approval.
                 </p>
               </div>
-              <div className="grid grid-cols-3 gap-2">
-                {(['customer', 'farmer', 'delivery'] as const).map((r) => (
+              <div className="grid grid-cols-2 gap-2">
+                {(['customer', 'farmer'] as const).map((r) => (
                   <button
                     key={r}
                     type="button"
@@ -395,7 +399,7 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
                         : 'border-border-hairline bg-white text-charcoal-700'
                     }`}
                   >
-                    {r === 'delivery' ? 'Delivery' : r}
+                    {r}
                   </button>
                 ))}
               </div>
@@ -477,42 +481,6 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
                     onChange={(e) => setRecoveryPinCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                     className="px-3 py-2 rounded-lg border border-border-hairline bg-white text-xs tabular-nums"
                   />
-                </div>
-              )}
-              {recoveryRole === 'delivery' && (
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <select
-                    value={recoveryVehicle}
-                    onChange={(e) => setRecoveryVehicle(e.target.value)}
-                    className="px-3 py-2 rounded-lg border border-border-hairline bg-white text-xs"
-                  >
-                    <option value="Electric Two-Wheeler">Electric Two-Wheeler</option>
-                    <option value="Motorbike">Motorbike</option>
-                    <option value="Cargo Auto / 3-Wheeler">Cargo Auto / 3-Wheeler</option>
-                    <option value="Mini Truck / Van">Mini Truck / Van</option>
-                  </select>
-                  <select
-                    value={recoveryState}
-                    onChange={(e) => {
-                      const next = e.target.value;
-                      setRecoveryState(next);
-                      setRecoveryDistrict(getDistrictsForState(next)[0] || '');
-                    }}
-                    className="px-3 py-2 rounded-lg border border-border-hairline bg-white text-xs"
-                  >
-                    {INDIAN_STATES.map((st) => (
-                      <option key={st} value={st}>{st}</option>
-                    ))}
-                  </select>
-                  <select
-                    value={recoveryDistrict}
-                    onChange={(e) => setRecoveryDistrict(e.target.value)}
-                    className="px-3 py-2 rounded-lg border border-border-hairline bg-white text-xs"
-                  >
-                    {recoveryDistricts.map((d) => (
-                      <option key={d} value={d}>{d}</option>
-                    ))}
-                  </select>
                 </div>
               )}
               <button
@@ -708,6 +676,18 @@ export function LoginPage({ redirectNotice, navigate }: LoginPageProps) {
                 >
                   Create Account
                 </button>
+              </p>
+
+              <p className="text-center text-xs text-charcoal-500 pt-1">
+                Are you a delivery agent?{' '}
+                <a
+                  href={EXTERNAL_DELIVERY_APP_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-semibold text-forest-900 hover:underline"
+                >
+                  Sign in on the Delivery Agent Portal →
+                </a>
               </p>
             </div>
           )}

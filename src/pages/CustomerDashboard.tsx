@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
+  AlertCircle,
   FileDown,
   Heart,
   LifeBuoy,
@@ -13,6 +14,7 @@ import {
   ShoppingCart,
   Star,
   Trash2,
+  Truck,
   Upload,
   User,
   X,
@@ -89,6 +91,8 @@ export function CustomerDashboard({ initialTab = 'orders', navigate }: CustomerD
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [messages, setMessages] = useState<FarmerMessage[]>([]);
   const [loading, setLoading] = useState(true);
+  const [expandedTrackOrderIds, setExpandedTrackOrderIds] = useState<Record<string, boolean>>({});
+  const [deliveryLoadError, setDeliveryLoadError] = useState('');
 
   // Cancel order modal state
   const [cancelTarget, setCancelTarget] = useState<{ so: SellerOrder; ord: Order } | null>(null);
@@ -171,12 +175,32 @@ export function CustomerDashboard({ initialTab = 'orders', navigate }: CustomerD
     setLoading(true);
     void loadStaticData();
 
-    const unsubOrders = subscribeCustomerOrders(uid, (list) => {
-      setOrders(list);
-      setLoading(false);
-    });
-    const unsubRequests = subscribeCustomerDeliveryRequests(uid, setDeliveryRequests);
-    const unsubEvents = subscribeCustomerTrackingEvents(uid, setTrackingEvents);
+    setDeliveryLoadError('');
+    const unsubOrders = subscribeCustomerOrders(
+      uid,
+      (list) => {
+        setOrders(list);
+        setLoading(false);
+      },
+      (err) => {
+        setDeliveryLoadError(err.message || 'Unable to load live order updates right now.');
+        setLoading(false);
+      }
+    );
+    const unsubRequests = subscribeCustomerDeliveryRequests(
+      uid,
+      setDeliveryRequests,
+      (err) => {
+        setDeliveryLoadError(err.message || 'Live delivery tracking updates are temporarily unavailable.');
+      }
+    );
+    const unsubEvents = subscribeCustomerTrackingEvents(
+      uid,
+      setTrackingEvents,
+      (err) => {
+        setDeliveryLoadError(err.message || 'Live tracking timeline updates are temporarily unavailable.');
+      }
+    );
     const unsubMessages = subscribeUserMessages(uid, 'customer', setMessages);
 
     return () => {
@@ -636,6 +660,13 @@ export function CustomerDashboard({ initialTab = 'orders', navigate }: CustomerD
                 </button>
               </div>
 
+              {deliveryLoadError && (
+                <div className="bg-red-50 border border-red-200 rounded-xl p-3.5 text-xs text-red-900 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-red-700" />
+                  <span>{deliveryLoadError}</span>
+                </div>
+              )}
+
               {loading ? (
                 <div className="h-40 bg-earth-50 rounded-xl animate-pulse" />
               ) : orders.length === 0 ? (
@@ -658,6 +689,16 @@ export function CustomerDashboard({ initialTab = 'orders', navigate }: CustomerD
                   const childOrders = sellerOrders.filter((s) => s.mainOrderId === ord.id);
                   const orderEvents = trackingEvents.filter((e) => e.orderId === ord.id);
                   const orderRequests = deliveryRequests.filter((r) => r.orderId === ord.id);
+                  const isTrackingOpen = Boolean(expandedTrackOrderIds[ord.id]);
+                  const primaryReq = orderRequests[0];
+                  const latestStatus = primaryReq?.status || ord.deliveryStatus || 'pending';
+                  const assignedAgentName =
+                    primaryReq?.assignedPartnerName || ord.assignedPartnerName;
+                  const assignedAgentPhone =
+                    primaryReq?.assignedPartnerPhone || ord.assignedPartnerPhone;
+                  const estDelivery =
+                    primaryReq?.estimatedDeliveryDate || ord.estimatedDeliveryDate;
+                  const isCancelledOrder = ord.orderStatus === 'Cancelled';
 
                   return (
                     <article
@@ -677,6 +718,28 @@ export function CustomerDashboard({ initialTab = 'orders', navigate }: CustomerD
                               ? ` · Placed ${new Date(ord.createdAt.seconds * 1000).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}`
                               : ''}
                           </p>
+                          <p className="text-xs text-charcoal-700 mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                            <span>
+                              Delivery Charge:{' '}
+                              <strong className="text-forest-900 tabular-nums">
+                                {ord.shippingFee === 0 ? 'Free' : `₹${ord.shippingFee.toFixed(2)}`}
+                              </strong>
+                            </span>
+                            {estDelivery && (
+                              <span>
+                                Est. Delivery: <strong className="text-forest-900">{estDelivery}</strong>
+                              </span>
+                            )}
+                            {assignedAgentName && (
+                              <span>
+                                Agent:{' '}
+                                <strong className="text-forest-900">
+                                  {assignedAgentName}
+                                  {assignedAgentPhone ? ` (${assignedAgentPhone})` : ''}
+                                </strong>
+                              </span>
+                            )}
+                          </p>
                           <p className="text-xs text-charcoal-700 mt-1 flex items-start gap-1.5">
                             <MapPin className="w-3.5 h-3.5 text-forest-900 shrink-0 mt-0.5" />
                             <span>
@@ -692,26 +755,48 @@ export function CustomerDashboard({ initialTab = 'orders', navigate }: CustomerD
                             ₹{ord.total.toFixed(2)}
                           </p>
                           <p className="text-xs text-leaf-700 font-semibold">
-                            {formatDeliveryStatusLabel(ord.deliveryStatus || 'pending')}
+                            {isCancelledOrder
+                              ? 'Cancelled'
+                              : formatDeliveryStatusLabel(latestStatus)}
                           </p>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              try {
-                                downloadOrderInvoicePdf(ord, childOrders);
-                                pushToast(`Invoice INV-${ord.orderNumber}.pdf downloaded.`, 'success');
-                              } catch (err) {
-                                pushToast(
-                                  err instanceof Error ? err.message : 'Invoice generation failed.',
-                                  'error'
-                                );
+                          <div className="flex flex-wrap items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              aria-expanded={isTrackingOpen}
+                              onClick={() =>
+                                setExpandedTrackOrderIds((prev) => ({
+                                  ...prev,
+                                  [ord.id]: !prev[ord.id],
+                                }))
                               }
-                            }}
-                            className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border-hairline hover:border-forest-900 bg-fresh-50/70 text-[11px] font-semibold text-forest-900 cursor-pointer"
-                          >
-                            <FileDown className="w-3.5 h-3.5" />
-                            {t('downloadInvoice')}
-                          </button>
+                              className={`btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold cursor-pointer transition-colors ${
+                                isTrackingOpen
+                                  ? 'bg-forest-900 text-white border border-forest-900'
+                                  : 'bg-forest-900/5 hover:bg-forest-900 hover:text-white border border-forest-900/30 text-forest-900'
+                              }`}
+                            >
+                              <Truck className="w-3.5 h-3.5" />
+                              {isTrackingOpen ? 'Hide Tracking' : 'Track Order'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                try {
+                                  downloadOrderInvoicePdf(ord, childOrders);
+                                  pushToast(`Invoice INV-${ord.orderNumber}.pdf downloaded.`, 'success');
+                                } catch (err) {
+                                  pushToast(
+                                    err instanceof Error ? err.message : 'Invoice generation failed.',
+                                    'error'
+                                  );
+                                }
+                              }}
+                              className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border-hairline hover:border-forest-900 bg-fresh-50/70 text-[11px] font-semibold text-forest-900 cursor-pointer"
+                            >
+                              <FileDown className="w-3.5 h-3.5" />
+                              {t('downloadInvoice')}
+                            </button>
+                          </div>
                         </div>
                       </div>
 
@@ -792,11 +877,22 @@ export function CustomerDashboard({ initialTab = 'orders', navigate }: CustomerD
                                   ))}
                                 </ul>
 
-                                <OrderTrackingTimeline
-                                  order={ord}
-                                  request={req}
-                                  events={evs.length > 0 ? evs : orderEvents}
-                                />
+                                {isTrackingOpen && (
+                                  <OrderTrackingTimeline
+                                    order={ord}
+                                    request={req}
+                                    events={evs.length > 0 ? evs : orderEvents}
+                                    deliveryFee={
+                                      typeof req?.deliveryFee === 'number'
+                                        ? req.deliveryFee
+                                        : Number(
+                                            (
+                                              ord.shippingFee / Math.max(1, childOrders.length)
+                                            ).toFixed(2)
+                                          )
+                                    }
+                                  />
+                                )}
 
                                 <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
                                   <button
@@ -856,11 +952,14 @@ export function CustomerDashboard({ initialTab = 'orders', navigate }: CustomerD
                           })}
                         </div>
                       ) : (
-                        <OrderTrackingTimeline
-                          order={ord}
-                          request={orderRequests[0]}
-                          events={orderEvents}
-                        />
+                        isTrackingOpen && (
+                          <OrderTrackingTimeline
+                            order={ord}
+                            request={orderRequests[0]}
+                            events={orderEvents}
+                            deliveryFee={ord.shippingFee}
+                          />
+                        )
                       )}
                     </article>
                   );

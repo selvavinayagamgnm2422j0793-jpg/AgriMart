@@ -28,9 +28,9 @@ import {
   getPendingRegistration,
   normalizeRegisterRole,
   savePendingRegistration,
-  type PendingDeliveryDetails,
   type PendingFarmerDetails,
   type PendingRegistration,
+  type SelfRegisterRole,
 } from '../lib/pendingRegistration';
 import {
   ADMIN_BOOTSTRAP_EMAIL,
@@ -97,17 +97,16 @@ interface AuthContextValue {
     phone: string
   ) => Promise<{ user: User; needsEmailVerification: boolean }>;
   registerRoleWithGoogle: (
-    roleType: Exclude<UserRole, 'admin'>
+    roleType: SelfRegisterRole
   ) => Promise<UserProfile>;
   registerRoleWithEmail: (
     fullName: string,
     email: string,
     password: string,
     phone: string,
-    roleType: Exclude<UserRole, 'admin'>,
+    roleType: SelfRegisterRole,
     pendingDetails?: {
       farmer?: PendingFarmerDetails;
-      delivery?: PendingDeliveryDetails;
     }
   ) => Promise<{ user: User; needsEmailVerification: boolean }>;
   resetPassword: (email: string) => Promise<void>;
@@ -120,9 +119,8 @@ interface AuthContextValue {
   completeVerifiedProfile: (payload: {
     fullName: string;
     phone: string;
-    role: Exclude<UserRole, 'admin'>;
+    role: SelfRegisterRole;
     farmer?: PendingFarmerDetails;
-    delivery?: PendingDeliveryDetails;
   }) => Promise<{ profile: UserProfile; issue: AuthIssue }>;
   refreshProfile: () => Promise<void>;
   logout: () => Promise<void>;
@@ -228,37 +226,6 @@ async function ensureRoleSubdocsFromPending(
       );
     }
     return fSnap.exists() || canCreateProfile;
-  }
-
-  if (verifiedRole === 'delivery' && pending.delivery) {
-    const dRef = doc(db, 'deliveryPartners', fbUser.uid);
-    const dSnap = await withTimeout(
-      getDoc(dRef),
-      FIRESTORE_OP_TIMEOUT_MS,
-      'checking delivery partner profile'
-    );
-    const safePhone = (pending.phone || fbUser.phoneNumber || '').trim();
-    let deliveryReady = dSnap.exists();
-    if (!dSnap.exists() && safePhone.length >= 7) {
-      await withTimeout(
-        setDoc(dRef, {
-          userId: fbUser.uid,
-          fullName: (pending.fullName || fbUser.displayName || 'Delivery Partner').slice(0, 120),
-          phone: safePhone.slice(0, 20),
-          vehicleType: pending.delivery.vehicleType.slice(0, 40),
-          state: pending.delivery.state.slice(0, 80),
-          district: pending.delivery.district.slice(0, 80),
-          verificationStatus: 'pending',
-          isAvailable: true,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }),
-        FIRESTORE_OP_TIMEOUT_MS,
-        'creating delivery partner profile'
-      );
-      deliveryReady = true;
-    }
-    return deliveryReady;
   }
 
   return verifiedRole === 'customer';
@@ -391,7 +358,7 @@ async function resolveAccountFromFirestore(
           profile: pendingProfile,
           role: safeRole,
           farmerStatus: safeRole === 'farmer' ? (subdocsReady ? 'pending' : null) : null,
-          deliveryStatus: safeRole === 'delivery' ? (subdocsReady ? 'pending' : null) : null,
+          deliveryStatus: null,
           issue: null,
         };
       } catch (err) {
@@ -562,21 +529,16 @@ async function resolveAccountFromFirestore(
       farmerStatus = null;
     }
   } else if (verifiedRole === 'delivery') {
+    // Preserve existing delivery agent records without creating new delivery profiles from main site
     try {
       const dSnap = await withTimeout(
         getDoc(doc(db, 'deliveryPartners', fbUser.uid)),
         FIRESTORE_OP_TIMEOUT_MS,
         'loading delivery profile'
       );
-      if (!dSnap.exists() && pendingForSubdoc?.role === 'delivery' && pendingForSubdoc.delivery) {
-        await ensureRoleSubdocsFromPending(fbUser, 'delivery', pendingForSubdoc);
-        clearPendingRegistration(fbUser.email);
-        deliveryStatus = 'pending';
-      } else {
-        deliveryStatus = dSnap.exists()
-          ? normalizeVerificationStatus(dSnap.data().verificationStatus)
-          : 'pending';
-      }
+      deliveryStatus = dSnap.exists()
+        ? normalizeVerificationStatus(dSnap.data().verificationStatus)
+        : 'pending';
     } catch {
       deliveryStatus = 'pending';
     }
@@ -824,8 +786,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const registerRoleWithGoogle = useCallback(
-    async (roleType: Exclude<UserRole, 'admin'>): Promise<UserProfile> => {
-      const safeRole = normalizeRegisterRole(roleType);
+    async (roleType: SelfRegisterRole): Promise<UserProfile> => {
+      const requestedRole = String(roleType || '').trim().toLowerCase();
+      if (requestedRole === 'delivery') {
+        throw new Error(
+          'Delivery Partner registration is only available on the dedicated Delivery Agent website (https://uzhavan-direct-delivery-web.vercel.app/).'
+        );
+      }
+      if (requestedRole === 'admin') {
+        throw new Error('Administrator accounts cannot be self-registered.');
+      }
+      const safeRole = normalizeRegisterRole(requestedRole);
       manualFlowRef.current = true;
       setRoleLoading(true);
       try {
@@ -884,7 +855,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           profile: newProfile,
           role: assignedRole,
           farmerStatus: null,
-          deliveryStatus: assignedRole === 'delivery' ? 'pending' : null,
+          deliveryStatus: null,
           issue: null,
         });
         return newProfile;
@@ -903,13 +874,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       email: string,
       password: string,
       phone: string,
-      roleType: Exclude<UserRole, 'admin'>,
+      roleType: SelfRegisterRole,
       pendingDetails?: {
         farmer?: PendingFarmerDetails;
-        delivery?: PendingDeliveryDetails;
       }
     ) => {
-      const safeRole = normalizeRegisterRole(roleType);
+      const requestedRole = String(roleType || '').trim().toLowerCase();
+      if (requestedRole === 'delivery') {
+        throw new Error(
+          'Delivery Partner registration is only available on the dedicated Delivery Agent website (https://uzhavan-direct-delivery-web.vercel.app/).'
+        );
+      }
+      if (requestedRole === 'admin') {
+        throw new Error('Administrator accounts cannot be self-registered.');
+      }
+      const safeRole = normalizeRegisterRole(requestedRole);
       const cleanEmail = email.trim().toLowerCase();
       const cleanName = fullName.trim().slice(0, 120);
       const cleanPhone = phone.trim().slice(0, 20);
@@ -920,7 +899,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
 
         // Store non-sensitive registration details (never password) so email-verified
-        // sign-in completes users/{uid} and farmer/delivery sub-docs reliably.
+        // sign-in completes users/{uid} and farmer sub-docs reliably.
         savePendingRegistration({
           uid: cred.user.uid,
           email: cleanEmail,
@@ -928,7 +907,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           phone: cleanPhone,
           role: safeRole,
           farmer: pendingDetails?.farmer,
-          delivery: pendingDetails?.delivery,
         });
 
         try {
@@ -1027,9 +1005,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     async (payload: {
       fullName: string;
       phone: string;
-      role: Exclude<UserRole, 'admin'>;
+      role: SelfRegisterRole;
       farmer?: PendingFarmerDetails;
-      delivery?: PendingDeliveryDetails;
     }) => {
       assertOnlineForAuth();
       const user = auth.currentUser;
@@ -1065,7 +1042,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
       }
 
-      const safeRole = normalizeRegisterRole(payload.role);
+      const requestedRecoveryRole = String(payload.role || '').trim().toLowerCase();
+      if (requestedRecoveryRole === 'delivery') {
+        throw new Error(
+          'Delivery Partner registration is only available on the dedicated Delivery Agent website (https://uzhavan-direct-delivery-web.vercel.app/).'
+        );
+      }
+      if (requestedRecoveryRole === 'admin') {
+        throw new Error('Administrator accounts cannot be self-registered.');
+      }
+      const safeRole = normalizeRegisterRole(requestedRecoveryRole);
       const userRef = doc(db, 'users', user.uid);
       const existingSnap = await withTimeout(
         getDoc(userRef),
@@ -1102,9 +1088,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           throw new Error('Please complete all required farm verification details (including mobile number and 6-digit PIN code).');
         }
       }
-      if (safeRole === 'delivery' && (!payload.delivery || cleanPhone.length < 7)) {
-        throw new Error('Please enter your mobile number and delivery region details.');
-      }
 
       manualFlowRef.current = true;
       setRoleLoading(true);
@@ -1114,7 +1097,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           fullName: cleanName,
           email: cleanEmail,
           phone: cleanPhone,
-          role: safeRole, // Strictly customer | farmer | delivery — never admin
+          role: safeRole, // Strictly customer | farmer — never delivery or admin
           status: 'active',
         };
         await withTimeout(
@@ -1134,7 +1117,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           phone: cleanPhone,
           role: safeRole,
           farmer: payload.farmer,
-          delivery: payload.delivery,
           createdAtMs: Date.now(),
         });
         if (subdocsReady) {
@@ -1145,7 +1127,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           profile: newProfile,
           role: safeRole,
           farmerStatus: safeRole === 'farmer' ? (subdocsReady ? 'pending' : null) : null,
-          deliveryStatus: safeRole === 'delivery' ? (subdocsReady ? 'pending' : null) : null,
+          deliveryStatus: null,
           issue: null,
         };
         applyResolved(user, resolved);
