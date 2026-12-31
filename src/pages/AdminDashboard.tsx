@@ -37,6 +37,7 @@ import { useMarketplace } from '../context/MarketplaceContext';
 import {
   adminAssignDeliveryPartner,
   adminCreatePayout,
+  adminDeleteCategory,
   adminDeleteUserAccount,
   adminProcessRefund,
   adminReplyTicket,
@@ -48,11 +49,15 @@ import {
   adminUpdatePayoutStatus,
   adminUpdateUserRoleOrStatus,
   archiveProduct,
+  CATEGORY_DELETE_ASSOCIATED_ERROR,
+  CATEGORY_DELETE_FAILED_ERROR,
+  countProductsInCategory,
   deleteProduct,
   deleteProductImageAsset,
   fetchAdminCollection,
   seedStarterCatalog,
   subscribeAdminProducts,
+  subscribeCategories,
   subscribeFarmerProfilesForAdmin,
   subscribeUsersForAdmin,
   updateProduct,
@@ -136,6 +141,12 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
   const [deleteReason, setDeleteReason] = useState('');
   const [pendingFarmerSuspend, setPendingFarmerSuspend] = useState<(FarmerProfile & { id: string }) | null>(null);
   const [pendingProductDelete, setPendingProductDelete] = useState<Product | null>(null);
+  const [pendingCategoryDelete, setPendingCategoryDelete] = useState<{
+    category: Category;
+    productCount: number;
+    checking: boolean;
+  } | null>(null);
+  const [deletingCategory, setDeletingCategory] = useState(false);
   const [userSearch, setUserSearch] = useState('');
   const [userRoleFilter, setUserRoleFilter] = useState('all');
   const [productSearch, setProductSearch] = useState('');
@@ -171,9 +182,8 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [dp, cat, o, so, sh, pay, com, po, cp, tk, aud] = await Promise.all([
+      const [dp, o, so, sh, pay, com, po, cp, tk, aud] = await Promise.all([
         fetchAdminCollection<Omit<DeliveryPartner, 'id'>>('deliveryPartners'),
-        fetchAdminCollection<Omit<Category, 'id'>>('categories'),
         fetchAdminCollection<Omit<Order, 'id'>>('orders'),
         fetchAdminCollection<Omit<SellerOrder, 'id'>>('sellerOrders'),
         fetchAdminCollection<Omit<ShipmentRecord, 'id'>>('shipments'),
@@ -185,7 +195,6 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
         fetchAdminCollection<Omit<AuditLog, 'id'>>('auditLogs'),
       ]);
       setPartners(dp);
-      setCategories(cat.sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0)));
       setOrders(o);
       setSellerOrders(so);
       setShipments(sh);
@@ -204,6 +213,14 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
     if (!isAdmin) return;
     void loadAll();
     const unsubDelivery = subscribeAllDeliveryRequestsForAdmin(setDeliveryRequests);
+    const unsubCategories = subscribeCategories(
+      (list) => {
+        setCategories(list);
+      },
+      (err) => {
+        console.warn('Admin categories live sync warning:', err.message);
+      }
+    );
     const unsubProducts = subscribeAdminProducts(
       200,
       (list) => {
@@ -215,6 +232,7 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
     );
     return () => {
       unsubDelivery();
+      unsubCategories();
       unsubProducts();
     };
   }, [isAdmin]);
@@ -461,6 +479,58 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
     setNewCatDesc('');
     await Promise.all([loadAll(), refreshCatalog()]);
     pushToast('Category saved.', 'success');
+  };
+
+  const handleRequestDeleteCategory = (category: Category) => {
+    const initialCount = products.filter(
+      (p) =>
+        p.categoryId === category.id ||
+        p.categoryName.toLowerCase() === category.name.toLowerCase()
+    ).length;
+    setPendingCategoryDelete({ category, productCount: initialCount, checking: true });
+    void countProductsInCategory(category.id, category.name)
+      .then((exactCount) => {
+        setPendingCategoryDelete((prev) =>
+          prev && prev.category.id === category.id
+            ? { ...prev, productCount: exactCount, checking: false }
+            : prev
+        );
+      })
+      .catch(() => {
+        setPendingCategoryDelete((prev) =>
+          prev && prev.category.id === category.id ? { ...prev, checking: false } : prev
+        );
+      });
+  };
+
+  const handleConfirmDeleteCategory = async () => {
+    if (!pendingCategoryDelete || !isAdmin) return;
+    const { category, productCount } = pendingCategoryDelete;
+    if (productCount > 0) {
+      pushToast(CATEGORY_DELETE_ASSOCIATED_ERROR, 'error');
+      return;
+    }
+    setDeletingCategory(true);
+    try {
+      await adminDeleteCategory(category.id, category.name);
+      setPendingCategoryDelete(null);
+      pushToast('Category deleted successfully.', 'success');
+      void loadAll();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : CATEGORY_DELETE_FAILED_ERROR;
+      if (msg === CATEGORY_DELETE_ASSOCIATED_ERROR) {
+        setPendingCategoryDelete((prev) =>
+          prev && prev.category.id === category.id
+            ? { ...prev, productCount: Math.max(prev.productCount, 1), checking: false }
+            : prev
+        );
+        pushToast(CATEGORY_DELETE_ASSOCIATED_ERROR, 'error');
+      } else {
+        pushToast(CATEGORY_DELETE_FAILED_ERROR, 'error');
+      }
+    } finally {
+      setDeletingCategory(false);
+    }
   };
 
   const handleSaveCoupon = async (e: FormEvent) => {
@@ -1350,23 +1420,77 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
 
               {tab === 'categories' && (
                 <div className="grid grid-cols-1 xl:grid-cols-[1fr_340px] gap-6 items-start">
-                  <div className="bg-white border border-border-hairline rounded-2xl p-6 space-y-3">
-                    <h2 className="font-display text-xl font-bold">Agriculture Categories</h2>
-                    {categories.map((c) => (
-                      <div key={c.id} className="flex items-center justify-between py-2.5 border-b last:border-b-0 border-border-hairline text-sm">
-                        <div>
-                          <p className="font-semibold">{c.name}</p>
-                          <p className="text-xs text-charcoal-500">{c.description}</p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => void adminSaveCategory({ ...c, active: !c.active }).then(() => Promise.all([loadAll(), refreshCatalog()]))}
-                          className={`text-xs font-semibold cursor-pointer ${c.active ? 'text-fresh-600' : 'text-charcoal-500'}`}
-                        >
-                          {c.active ? 'Active' : 'Disabled'}
-                        </button>
+                  <div className="bg-white border border-border-hairline rounded-2xl p-5 sm:p-6 space-y-3">
+                    <div className="flex items-center justify-between gap-2 pb-1">
+                      <h2 className="font-display text-xl font-bold text-forest-900">
+                        Agriculture Categories
+                      </h2>
+                      <span className="text-xs font-semibold text-charcoal-500 tabular-nums">
+                        {categories.length} total
+                      </span>
+                    </div>
+                    {categories.length === 0 ? (
+                      <div className="py-8 text-center text-sm text-charcoal-500 border border-dashed border-border-hairline rounded-xl bg-canvas-50/50">
+                        No categories found. Use the Add Category form to create one.
                       </div>
-                    ))}
+                    ) : (
+                      categories.map((c) => {
+                        const associatedCount = products.filter(
+                          (p) =>
+                            p.categoryId === c.id ||
+                            p.categoryName.toLowerCase() === c.name.toLowerCase()
+                        ).length;
+                        const isBusyDeleting =
+                          deletingCategory && pendingCategoryDelete?.category.id === c.id;
+                        return (
+                          <div
+                            key={c.id}
+                            className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 py-3 border-b last:border-b-0 border-border-hairline text-sm"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <p className="font-semibold text-charcoal-900">{c.name}</p>
+                                {associatedCount > 0 && (
+                                  <span className="text-[11px] font-medium text-charcoal-500 tabular-nums">
+                                    {associatedCount} product{associatedCount === 1 ? '' : 's'}
+                                  </span>
+                                )}
+                              </div>
+                              {c.description && (
+                                <p className="text-xs text-charcoal-500 mt-0.5">{c.description}</p>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-3 shrink-0 self-end sm:self-center">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void adminSaveCategory({ ...c, active: !c.active }).then(() =>
+                                    Promise.all([loadAll(), refreshCatalog()])
+                                  )
+                                }
+                                className={`text-xs font-semibold cursor-pointer ${
+                                  c.active ? 'text-fresh-600' : 'text-charcoal-500'
+                                }`}
+                              >
+                                {c.active ? 'Active' : 'Disabled'}
+                              </button>
+                              {isAdmin && (
+                                <button
+                                  type="button"
+                                  disabled={isBusyDeleting}
+                                  onClick={() => handleRequestDeleteCategory(c)}
+                                  aria-label={`Delete category ${c.name}`}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-red-200 bg-red-50/70 hover:bg-red-100 text-red-700 text-xs font-semibold cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <span>Delete</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
                   </div>
                   <form onSubmit={(e) => void handleSaveCategory(e)} className="bg-canvas-50 border border-border-hairline rounded-xl p-5 space-y-3">
                     <h3 className="font-display text-base font-bold">Add Category</h3>
@@ -1966,6 +2090,52 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
               (via server <span className="font-mono">FIREBASE_SERVICE_ACCOUNT_JSON</span> or deployed Cloud Function{' '}
               <span className="font-mono">adminDeleteUserAccount</span>). Orders, invoices, payments, and audit logs are preserved.
             </p>
+          </div>
+        )}
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        open={Boolean(pendingCategoryDelete)}
+        title="Delete Category"
+        description="Are you sure you want to delete this category?"
+        confirmLabel={deletingCategory ? 'Deleting...' : 'Delete Category'}
+        cancelLabel="Cancel"
+        destructive
+        busy={deletingCategory}
+        confirmDisabled={
+          !pendingCategoryDelete ||
+          pendingCategoryDelete.checking ||
+          pendingCategoryDelete.productCount > 0
+        }
+        onCancel={() => {
+          if (!deletingCategory) setPendingCategoryDelete(null);
+        }}
+        onConfirm={() => void handleConfirmDeleteCategory()}
+      >
+        {pendingCategoryDelete && (
+          <div className="space-y-3 text-xs">
+            <div className="p-3.5 rounded-xl bg-canvas-50 border border-border-hairline space-y-1.5 text-charcoal-900">
+              <p>
+                <span className="font-semibold text-forest-900">Category:</span>{' '}
+                {pendingCategoryDelete.category.name}
+              </p>
+              <p className="tabular-nums">
+                <span className="font-semibold text-forest-900">Associated products:</span>{' '}
+                {pendingCategoryDelete.checking
+                  ? 'Checking...'
+                  : pendingCategoryDelete.productCount}
+              </p>
+            </div>
+            {!pendingCategoryDelete.checking && pendingCategoryDelete.productCount > 0 ? (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-800 font-medium leading-relaxed">
+                {CATEGORY_DELETE_ASSOCIATED_ERROR}
+              </div>
+            ) : (
+              <p className="text-[11px] text-charcoal-600 leading-relaxed">
+                This permanently removes the category from Firestore. Existing orders and products
+                are never deleted automatically.
+              </p>
+            )}
           </div>
         )}
       </ConfirmDialog>

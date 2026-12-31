@@ -188,6 +188,14 @@ service cloud.firestore {
         isNonNegNum(d.sortOrder);
     }
 
+    function isValidDeletedCategory(d) {
+      return d.keys().hasAll(['categoryId', 'deletedBy', 'deletedAt']) &&
+        d.keys().hasOnly(['categoryId', 'deletedBy', 'deletedAt']) &&
+        isValidId(d.categoryId) &&
+        isValidId(d.deletedBy) &&
+        d.deletedAt is timestamp;
+    }
+
     function isValidProduct(d) {
       return d.keys().hasAll([
           'sellerId', 'storeId', 'storeName', 'name', 'description',
@@ -778,6 +786,20 @@ service cloud.firestore {
       allow list: if true;
       allow create: if isValidId(categoryId) && isAdmin() && isValidCategory(incoming());
       allow update: if isValidId(categoryId) && isValidCategory(incoming()) && isAdmin();
+      allow delete: if isValidId(categoryId) && isAdmin();
+    }
+
+    match /deletedCategories/{categoryId} {
+      allow get: if isValidId(categoryId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(categoryId) && isAdmin() && isValidDeletedCategory(incoming()) &&
+        incoming().categoryId == categoryId &&
+        incoming().deletedBy == request.auth.uid &&
+        incoming().deletedAt == request.time;
+      allow update: if isValidId(categoryId) && isAdmin() && isValidDeletedCategory(incoming()) &&
+        incoming().categoryId == categoryId &&
+        incoming().deletedBy == request.auth.uid &&
+        incoming().deletedAt == request.time;
       allow delete: if isValidId(categoryId) && isAdmin();
     }
 

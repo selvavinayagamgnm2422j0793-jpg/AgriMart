@@ -166,13 +166,30 @@ export async function fetchMarketplaceSettings(): Promise<MarketplaceSettings> {
 
 export async function fetchCategories(): Promise<Category[]> {
   try {
-    const q = query(collection(db, 'categories'), orderBy('sortOrder', 'asc'), limit(50));
+    const q = query(collection(db, 'categories'), orderBy('sortOrder', 'asc'), limit(100));
     const snap = await getDocs(q);
-    if (snap.empty) return DEFAULT_CATEGORIES;
     return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Category, 'id'>) }));
-  } catch {
-    return DEFAULT_CATEGORIES;
+  } catch (err) {
+    console.warn('Could not load categories:', err instanceof Error ? err.message : err);
+    return [];
   }
+}
+
+export function subscribeCategories(
+  onData: (categories: Category[]) => void,
+  onError?: (error: Error) => void
+): Unsubscribe {
+  const q = query(collection(db, 'categories'), orderBy('sortOrder', 'asc'), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Category, 'id'>) })));
+    },
+    (err) => {
+      console.error('Real-time categories listener error:', err instanceof Error ? err.message : err);
+      onError?.(new Error(formatFirestoreUserError(err, 'categories')));
+    }
+  );
 }
 
 export async function fetchActiveProducts(max = 60): Promise<Product[]> {
@@ -2120,10 +2137,43 @@ export async function adminDeleteUserAccount(
   }
 }
 
+const DEFAULT_CATEGORY_IDS = new Set(DEFAULT_CATEGORIES.map((c) => c.id));
+export const CATEGORY_DELETE_ASSOCIATED_ERROR =
+  'Reassign the associated products before deleting this category.';
+export const CATEGORY_DELETE_FAILED_ERROR =
+  'Unable to delete category. Please try again.';
+
+export async function countProductsInCategory(
+  categoryId: string,
+  categoryName?: string
+): Promise<number> {
+  const cleanId = categoryId.trim();
+  const cleanName = (categoryName || '').trim();
+  const matchedIds = new Set<string>();
+
+  const queries = [
+    query(collection(db, 'products'), where('categoryId', '==', cleanId), limit(500)),
+  ];
+  if (cleanName) {
+    queries.push(
+      query(collection(db, 'products'), where('categoryName', '==', cleanName), limit(500))
+    );
+  }
+
+  const snaps = await Promise.all(queries.map((q) => getDocs(q)));
+  for (const snap of snaps) {
+    for (const d of snap.docs) {
+      matchedIds.add(d.id);
+    }
+  }
+  return matchedIds.size;
+}
+
 export async function adminSaveCategory(category: Category): Promise<void> {
   const id = category.id.replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
   try {
-    await setDoc(
+    const batch = writeBatch(db);
+    batch.set(
       doc(db, 'categories', id),
       stripUndefined({
         name: category.name.slice(0, 80),
@@ -2135,10 +2185,71 @@ export async function adminSaveCategory(category: Category): Promise<void> {
         sortOrder: Number(category.sortOrder || 1),
       })
     );
+    // Clear any tombstone if an admin intentionally re-creates a previously deleted default category
+    if (DEFAULT_CATEGORY_IDS.has(id)) {
+      batch.delete(doc(db, 'deletedCategories', id));
+    }
+    await batch.commit();
     await writeAuditLog('save_category', 'categories', id, `Saved category ${category.name}`);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `categories/${id}`);
   }
+}
+
+export async function adminDeleteCategory(
+  categoryId: string,
+  categoryName?: string
+): Promise<void> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !currentUser.emailVerified) {
+    throw new Error(CATEGORY_DELETE_FAILED_ERROR);
+  }
+  const id = categoryId.trim();
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
+    throw new Error(CATEGORY_DELETE_FAILED_ERROR);
+  }
+
+  let associatedCount = 0;
+  try {
+    associatedCount = await countProductsInCategory(id, categoryName);
+  } catch (err) {
+    console.error('Failed to verify associated products before category delete:', err instanceof Error ? err.message : err);
+    throw new Error(CATEGORY_DELETE_FAILED_ERROR);
+  }
+
+  if (associatedCount > 0) {
+    throw new Error(CATEGORY_DELETE_ASSOCIATED_ERROR);
+  }
+
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'categories', id));
+    if (DEFAULT_CATEGORY_IDS.has(id)) {
+      batch.set(doc(db, 'deletedCategories', id), {
+        categoryId: id,
+        deletedBy: currentUser.uid,
+        deletedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+        ? (err as { code: string }).code
+        : 'unknown';
+    console.error(
+      'Category delete failed:',
+      JSON.stringify({ code, path: `categories/${id}`, userId: currentUser.uid })
+    );
+    throw new Error(CATEGORY_DELETE_FAILED_ERROR);
+  }
+
+  await writeAuditLog(
+    'delete_category',
+    'categories',
+    id,
+    `Deleted category ${categoryName || id}`
+  ).catch(() => undefined);
 }
 
 export async function adminSaveSettings(settings: MarketplaceSettings): Promise<void> {
@@ -2291,8 +2402,21 @@ export async function adminProcessRefund(order: Order): Promise<void> {
 // ------------------------------------------------------------------
 
 export async function seedStarterCatalog(): Promise<{ stores: number; products: number; categories: number }> {
-  // 1. Seed 13 agriculture categories
+  // 1. Seed agriculture categories, skipping any default categories explicitly deleted by an admin
+  const [deletedSnap, existingCatSnap] = await Promise.all([
+    getDocs(query(collection(db, 'deletedCategories'), limit(100))).catch(() => null),
+    getDocs(query(collection(db, 'categories'), limit(100))).catch(() => null),
+  ]);
+  const deletedCategoryIds = new Set<string>(deletedSnap ? deletedSnap.docs.map((d) => d.id) : []);
+  const existingCategoryIds = new Set<string>(
+    existingCatSnap ? existingCatSnap.docs.map((d) => d.id) : []
+  );
+
+  let seededCategories = 0;
   for (const cat of DEFAULT_CATEGORIES) {
+    if (deletedCategoryIds.has(cat.id) || existingCategoryIds.has(cat.id)) {
+      continue;
+    }
     await setDoc(doc(db, 'categories', cat.id), {
       name: cat.name,
       slug: cat.slug,
@@ -2302,6 +2426,7 @@ export async function seedStarterCatalog(): Promise<{ stores: number; products: 
       active: true,
       sortOrder: cat.sortOrder,
     });
+    seededCategories += 1;
   }
 
   // 2. Seed default marketplace settings
@@ -2619,12 +2744,12 @@ export async function seedStarterCatalog(): Promise<{ stores: number; products: 
     'seed_starter_catalog',
     'settings',
     'marketplace',
-    'Seeded 13 categories, 3 approved stores, and 8 starter products.'
+    `Seeded ${seededCategories} categories, ${starterStores.length} approved stores, and ${starterProducts.length} starter products.`
   );
 
   return {
     stores: starterStores.length,
     products: starterProducts.length,
-    categories: DEFAULT_CATEGORIES.length,
+    categories: seededCategories,
   };
 }

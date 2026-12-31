@@ -7,7 +7,6 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { DEFAULT_CATEGORIES } from '../constants/categories';
 import {
   fetchActiveProducts,
   fetchApprovedStores,
@@ -16,6 +15,7 @@ import {
   loadCartFromFirestore,
   loadWishlistFromFirestore,
   subscribeActiveProducts,
+  subscribeCategories,
   syncCartToFirestore,
   syncWishlistToFirestore,
 } from '../services/marketplaceService';
@@ -86,7 +86,7 @@ const MarketplaceContext = createContext<MarketplaceContextValue | null>(null);
 
 export function MarketplaceProvider({ children }: { children: ReactNode }) {
   const { firebaseUser, authReady } = useAuth();
-  const [categories, setCategories] = useState<Category[]>(DEFAULT_CATEGORIES);
+  const [categories, setCategories] = useState<Category[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [stores, setStores] = useState<Store[]>([]);
   const [settings, setSettings] = useState<MarketplaceSettings>(DEFAULT_SETTINGS);
@@ -165,6 +165,14 @@ export function MarketplaceProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     void refreshCatalog();
+    const unsubCategories = subscribeCategories(
+      (cats) => {
+        setCategories(cats);
+      },
+      (err) => {
+        console.warn('Marketplace categories live sync warning:', err.message);
+      }
+    );
     const unsubActiveProducts = subscribeActiveProducts(
       80,
       (prods) => {
@@ -175,6 +183,7 @@ export function MarketplaceProvider({ children }: { children: ReactNode }) {
       }
     );
     return () => {
+      unsubCategories();
       unsubActiveProducts();
     };
   }, [refreshCatalog]);

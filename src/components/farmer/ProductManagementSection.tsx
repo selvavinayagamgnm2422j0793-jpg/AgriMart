@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { ConfirmDialog } from '../ConfirmDialog';
 import { SafeImage } from '../SafeImage';
-import { FARMER_PRODUCT_CATEGORIES } from '../../constants/indiaLocations';
+import { useMarketplace } from '../../context/MarketplaceContext';
 import {
   archiveProduct,
   parseValidatedStockInput,
@@ -57,6 +57,7 @@ export function ProductManagementSection({
   onNotify,
   highlightProductId,
 }: ProductManagementSectionProps) {
+  const { categories } = useMarketplace();
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('');
   const [stockDrafts, setStockDrafts] = useState<Record<string, string>>({});
@@ -347,9 +348,9 @@ export function ProductManagementSection({
               className="px-3 py-2 rounded-xl border border-[#174D32]/20 text-xs text-[#174D32] bg-white focus:outline-none focus:border-[#174D32] cursor-pointer"
             >
               <option value="">All categories</option>
-              {FARMER_PRODUCT_CATEGORIES.map((c) => (
-                <option key={c.key} value={c.label}>
-                  {c.label}
+              {categories.map((c) => (
+                <option key={c.id} value={c.name}>
+                  {c.name}
                 </option>
               ))}
             </select>

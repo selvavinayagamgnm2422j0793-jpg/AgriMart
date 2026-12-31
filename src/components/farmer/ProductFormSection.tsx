@@ -17,7 +17,6 @@ import {
 } from 'lucide-react';
 import { SafeImage } from '../SafeImage';
 import {
-  FARMER_PRODUCT_CATEGORIES,
   FARMING_METHODS,
   getDistrictsForState,
   INDIAN_STATES,
@@ -70,15 +69,17 @@ interface ProductFormSectionProps {
   onNotify: (message: string, tone: 'success' | 'error' | 'info') => void;
 }
 
-function resolveInitialCategoryKey(product: Product | null): string {
-  if (!product) return FARMER_PRODUCT_CATEGORIES[0].key;
-  const byName = FARMER_PRODUCT_CATEGORIES.find(
-    (c) => c.label.toLowerCase() === product.categoryName.toLowerCase()
-  );
-  if (byName) return byName.key;
-  const byId = FARMER_PRODUCT_CATEGORIES.find((c) => c.categoryId === product.categoryId);
-  if (byId) return byId.key;
-  return FARMER_PRODUCT_CATEGORIES[0].key;
+function resolveInitialCategoryId(product: Product | null, available: Category[]): string {
+  const activeList = available.filter((c) => c.active);
+  if (product) {
+    const byId = available.find((c) => c.id === product.categoryId);
+    if (byId) return byId.id;
+    const byName = available.find(
+      (c) => c.name.toLowerCase() === product.categoryName.toLowerCase()
+    );
+    if (byName) return byName.id;
+  }
+  return activeList[0]?.id || available[0]?.id || '';
 }
 
 function resolveInitialFarmingMethod(product: Product | null): FarmingMethod {
@@ -108,7 +109,9 @@ export function ProductFormSection({
     '';
 
   const [name, setName] = useState(editingProduct?.name || '');
-  const [categoryKey, setCategoryKey] = useState(() => resolveInitialCategoryKey(editingProduct));
+  const [categoryKey, setCategoryKey] = useState(() =>
+    resolveInitialCategoryId(editingProduct, categories)
+  );
   const [description, setDescription] = useState(editingProduct?.description || '');
   const [price, setPrice] = useState(editingProduct ? String(editingProduct.price) : '');
   const [marketPrice, setMarketPrice] = useState(
@@ -191,8 +194,24 @@ export function ProductFormSection({
     return 0;
   }, [numericPrice, numericMarketPrice]);
 
+  const liveCategoryOptions = useMemo(
+    () => categories.filter((c) => c.active || (editingProduct && c.id === editingProduct.categoryId)),
+    [categories, editingProduct]
+  );
+
+  useEffect(() => {
+    if (liveCategoryOptions.length === 0) {
+      if (categoryKey !== '') setCategoryKey('');
+      return;
+    }
+    const stillExists = liveCategoryOptions.some((c) => c.id === categoryKey);
+    if (!stillExists) {
+      setCategoryKey(liveCategoryOptions[0].id);
+    }
+  }, [liveCategoryOptions, categoryKey]);
+
   const selectedCategory =
-    FARMER_PRODUCT_CATEGORIES.find((c) => c.key === categoryKey) || FARMER_PRODUCT_CATEGORIES[0];
+    liveCategoryOptions.find((c) => c.id === categoryKey) || liveCategoryOptions[0] || null;
 
   const availableDistricts = useMemo(() => getDistrictsForState(stateVal), [stateVal]);
 
@@ -345,6 +364,9 @@ export function ProductFormSection({
     if (name.trim().length < 2) {
       next.name = 'Enter a clear product name (at least 2 characters).';
     }
+    if (!selectedCategory) {
+      next.category = 'Select an active product category.';
+    }
     if (description.trim().length < 4) {
       next.description = 'Add a short product description (at least 4 characters).';
     }
@@ -445,8 +467,12 @@ export function ProductFormSection({
         }
       }
 
+      if (!selectedCategory) {
+        throw new Error('Select an active product category before saving.');
+      }
+
       if (finalImages.length === 0) {
-        const catFallback = categories.find((c) => c.id === selectedCategory.categoryId)?.imageUrl;
+        const catFallback = selectedCategory.imageUrl;
         if (catFallback) {
           finalImages.push(catFallback);
         }
@@ -472,8 +498,8 @@ export function ProductFormSection({
         farmerName: effectiveFarmerName,
         name: name.trim(),
         description: description.trim(),
-        categoryId: selectedCategory.categoryId,
-        categoryName: selectedCategory.label,
+        categoryId: selectedCategory.id,
+        categoryName: selectedCategory.name,
         images: finalImages.slice(0, MAX_IMAGES),
         imageAssets: finalAssets.slice(0, MAX_IMAGES),
         price: cleanPrice,
@@ -632,15 +658,28 @@ export function ProductFormSection({
                 <select
                   id="prod-category"
                   value={categoryKey}
-                  onChange={(e) => setCategoryKey(e.target.value)}
-                  className={`${fieldCls(false)} cursor-pointer`}
+                  onChange={(e) => {
+                    setCategoryKey(e.target.value);
+                    if (errors.category) setErrors((p) => ({ ...p, category: '' }));
+                  }}
+                  className={`${fieldCls(Boolean(errors.category))} cursor-pointer`}
                 >
-                  {FARMER_PRODUCT_CATEGORIES.map((c) => (
-                    <option key={c.key} value={c.key}>
-                      {c.label}
-                    </option>
-                  ))}
+                  {liveCategoryOptions.length === 0 ? (
+                    <option value="">No active categories available</option>
+                  ) : (
+                    liveCategoryOptions.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))
+                  )}
                 </select>
+                {errors.category && (
+                  <p className="text-xs text-red-600 flex items-center gap-1">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    {errors.category}
+                  </p>
+                )}
               </div>
             </div>
 
@@ -1244,7 +1283,7 @@ export function ProductFormSection({
                   <SafeImage
                     src={previewImg}
                     alt={name || 'Product preview'}
-                    fallbackLabel={selectedCategory.label}
+                    fallbackLabel={selectedCategory?.name || 'Category'}
                     className="w-full h-full object-cover"
                   />
                 ) : (
@@ -1262,7 +1301,7 @@ export function ProductFormSection({
 
               <div className="p-4 space-y-1.5">
                 <div className="flex items-center gap-1.5 text-xs text-charcoal-500 truncate">
-                  <span>{selectedCategory.label}</span>
+                  <span>{selectedCategory?.name || 'Category'}</span>
                   <span aria-hidden="true">·</span>
                   <span className={farmingMethod === 'Organic' ? 'text-fresh-600 font-semibold' : ''}>
                     {farmingMethod}

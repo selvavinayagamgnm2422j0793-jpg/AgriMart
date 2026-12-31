@@ -183,7 +183,7 @@ export function HomePage({ navigate }: HomePageProps) {
                 Browse by Category
               </h2>
               <p className="text-sm text-charcoal-500 mt-1">
-                13 agricultural categories from daily produce to heritage grains.
+                {categories.filter((c) => c.active).length} agricultural categories from daily produce to heritage grains.
               </p>
             </div>
             <button

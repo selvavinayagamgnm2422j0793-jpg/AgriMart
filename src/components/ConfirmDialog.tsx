@@ -8,6 +8,7 @@ interface ConfirmDialogProps {
   cancelLabel?: string;
   destructive?: boolean;
   busy?: boolean;
+  confirmDisabled?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
   children?: React.ReactNode;
@@ -21,6 +22,7 @@ export function ConfirmDialog({
   cancelLabel = 'Cancel',
   destructive = false,
   busy = false,
+  confirmDisabled = false,
   onConfirm,
   onCancel,
   children,
@@ -69,20 +71,20 @@ export function ConfirmDialog({
 
         {children}
 
-        <div className="flex items-center justify-end gap-2.5 pt-2">
+        <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2.5 pt-2">
           <button
             type="button"
             disabled={busy}
             onClick={onCancel}
-            className="px-4 py-2 rounded-xl border border-border-hairline bg-white hover:bg-earth-50 text-xs font-semibold text-charcoal-900 cursor-pointer"
+            className="w-full sm:w-auto px-4 py-2 rounded-xl border border-border-hairline bg-white hover:bg-earth-50 text-xs font-semibold text-charcoal-900 cursor-pointer disabled:opacity-60"
           >
             {cancelLabel}
           </button>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || confirmDisabled}
             onClick={onConfirm}
-            className={`btn-press inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold text-white cursor-pointer disabled:opacity-60 ${
+            className={`btn-press w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold text-white cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
               destructive
                 ? 'bg-red-700 hover:bg-red-800'
                 : 'bg-forest-900 hover:bg-forest-800'
