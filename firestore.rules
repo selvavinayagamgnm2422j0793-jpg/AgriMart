@@ -43,7 +43,7 @@ service cloud.firestore {
     }
 
     function isApprovedFarmer() {
-      return isActiveUser() &&
+      return isFarmerUser() &&
         exists(/databases/$(database)/documents/farmerProfiles/$(request.auth.uid)) &&
         get(/databases/$(database)/documents/farmerProfiles/$(request.auth.uid)).data.verificationStatus == 'approved';
     }
@@ -795,13 +795,40 @@ service cloud.firestore {
             incoming().rating == 0 &&
             incoming().reviewCount == 0 &&
             incoming().soldCount == 0 &&
-            isFarmerUser()
+            isApprovedFarmer()
           )
         );
-      allow update: if isValidId(productId) && isValidProduct(incoming()) && (
-        isAdmin() ||
+      allow update: if isValidId(productId) && (
+        (isAdmin() && isValidProduct(incoming())) ||
         (
-          isOwner(existing().sellerId) && isFarmerUser() &&
+          isOwner(existing().sellerId) && isApprovedFarmer() &&
+          incoming().sellerId == existing().sellerId &&
+          (!('storeId' in existing()) || incoming().storeId == existing().storeId) &&
+          incoming().updatedAt == request.time &&
+          isNonNegNum(incoming().stock) && incoming().stock <= 1000000 &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'updatedAt'])
+        ) ||
+        (
+          isOwner(existing().sellerId) && isApprovedFarmer() &&
+          incoming().sellerId == existing().sellerId &&
+          (!('storeId' in existing()) || incoming().storeId == existing().storeId) &&
+          incoming().updatedAt == request.time &&
+          isPosNum(incoming().price) && incoming().price <= 500000 &&
+          (!('mrp' in incoming()) || (isNonNegNum(incoming().mrp) && incoming().mrp <= 500000)) &&
+          (!('discountPercent' in incoming()) || (isNonNegNum(incoming().discountPercent) && incoming().discountPercent <= 100)) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['price', 'mrp', 'discountPercent', 'updatedAt'])
+        ) ||
+        (
+          isOwner(existing().sellerId) && isApprovedFarmer() &&
+          incoming().sellerId == existing().sellerId &&
+          (!('storeId' in existing()) || incoming().storeId == existing().storeId) &&
+          incoming().updatedAt == request.time &&
+          incoming().status in ['active', 'draft', 'inactive', 'archived'] &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        ) ||
+        (
+          isValidProduct(incoming()) &&
+          isOwner(existing().sellerId) && isApprovedFarmer() &&
           incoming().sellerId == existing().sellerId &&
           incoming().storeId == existing().storeId &&
           incoming().createdAt == existing().createdAt &&
@@ -815,21 +842,24 @@ service cloud.firestore {
           ])
         ) ||
         (
-          isVerified() &&
+          isActiveUser() &&
+          isNonNegNum(incoming().stock) && incoming().stock <= 1000000 &&
+          isNonNegNum(incoming().soldCount) &&
           incoming().stock < existing().stock &&
-          incoming().stock >= 0 &&
           incoming().soldCount > existing().soldCount &&
           incoming().updatedAt == request.time &&
           incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'soldCount', 'updatedAt'])
         ) ||
         (
-          isVerified() &&
+          isActiveUser() &&
+          isNonNegNum(incoming().rating) && incoming().rating <= 5 &&
+          isNonNegNum(incoming().reviewCount) &&
           incoming().reviewCount == existing().reviewCount + 1 &&
           incoming().updatedAt == request.time &&
           incoming().diff(existing()).affectedKeys().hasOnly(['rating', 'reviewCount', 'updatedAt'])
         )
       );
-      allow delete: if isValidId(productId) && (isAdmin() || (isOwner(existing().sellerId) && isFarmerUser()));
+      allow delete: if isValidId(productId) && (isAdmin() || (isOwner(existing().sellerId) && isApprovedFarmer()));
     }
 
     match /carts/{userId} {

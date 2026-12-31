@@ -52,6 +52,7 @@ import {
   deleteProductImageAsset,
   fetchAdminCollection,
   seedStarterCatalog,
+  subscribeAdminProducts,
   subscribeFarmerProfilesForAdmin,
   subscribeUsersForAdmin,
   updateProduct,
@@ -170,9 +171,8 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [dp, p, cat, o, so, sh, pay, com, po, cp, tk, aud] = await Promise.all([
+      const [dp, cat, o, so, sh, pay, com, po, cp, tk, aud] = await Promise.all([
         fetchAdminCollection<Omit<DeliveryPartner, 'id'>>('deliveryPartners'),
-        fetchAdminCollection<Omit<Product, 'id'>>('products'),
         fetchAdminCollection<Omit<Category, 'id'>>('categories'),
         fetchAdminCollection<Omit<Order, 'id'>>('orders'),
         fetchAdminCollection<Omit<SellerOrder, 'id'>>('sellerOrders'),
@@ -185,7 +185,6 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
         fetchAdminCollection<Omit<AuditLog, 'id'>>('auditLogs'),
       ]);
       setPartners(dp);
-      setProducts(p);
       setCategories(cat.sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0)));
       setOrders(o);
       setSellerOrders(so);
@@ -205,8 +204,18 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
     if (!isAdmin) return;
     void loadAll();
     const unsubDelivery = subscribeAllDeliveryRequestsForAdmin(setDeliveryRequests);
+    const unsubProducts = subscribeAdminProducts(
+      200,
+      (list) => {
+        setProducts(list);
+      },
+      (err) => {
+        console.warn('Admin products live sync warning:', err.message);
+      }
+    );
     return () => {
       unsubDelivery();
+      unsubProducts();
     };
   }, [isAdmin]);
 

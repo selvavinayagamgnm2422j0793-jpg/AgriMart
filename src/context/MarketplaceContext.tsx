@@ -15,6 +15,7 @@ import {
   fetchMarketplaceSettings,
   loadCartFromFirestore,
   loadWishlistFromFirestore,
+  subscribeActiveProducts,
   syncCartToFirestore,
   syncWishlistToFirestore,
 } from '../services/marketplaceService';
@@ -164,6 +165,18 @@ export function MarketplaceProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     void refreshCatalog();
+    const unsubActiveProducts = subscribeActiveProducts(
+      80,
+      (prods) => {
+        setProducts(prods);
+      },
+      (err) => {
+        console.warn('Marketplace active products live sync warning:', err.message);
+      }
+    );
+    return () => {
+      unsubActiveProducts();
+    };
   }, [refreshCatalog]);
 
   useEffect(() => {

@@ -18,6 +18,7 @@ import { SafeImage } from '../SafeImage';
 import { FARMER_PRODUCT_CATEGORIES } from '../../constants/indiaLocations';
 import {
   archiveProduct,
+  parseValidatedStockInput,
   updateProduct,
   updateProductPrice,
   updateProductStock,
@@ -111,10 +112,17 @@ export function ProductManagementSection({
   }, [products, mode, viewFilter, categoryFilter, search]);
 
   const handleSaveStock = async (product: Product, nextValue?: number) => {
-    const raw = nextValue !== undefined ? String(nextValue) : stockDrafts[product.id];
-    const parsed = Math.max(0, Math.floor(Number(raw)));
-    if (!Number.isFinite(parsed) || Number.isNaN(parsed)) {
-      onNotify('Enter a valid non-negative stock quantity.', 'error');
+    const raw = nextValue !== undefined ? nextValue : stockDrafts[product.id];
+    let parsed: number;
+    try {
+      parsed = parseValidatedStockInput(raw);
+    } catch (validationErr) {
+      onNotify(
+        validationErr instanceof Error
+          ? validationErr.message
+          : 'Enter a valid non-negative stock quantity.',
+        'error'
+      );
       return;
     }
     setBusyId(product.id);
@@ -157,17 +165,11 @@ export function ProductManagementSection({
           setBusyId(null);
           return;
         }
-        const discountPercent = computeDiscountPercent(
-          parsedPrice,
-          parsedMrp > 0 ? parsedMrp : undefined
-        );
-        await updateProduct(product.id, {
-          price: Number(parsedPrice.toFixed(2)),
-          mrp: parsedMrp > 0 ? Number(parsedMrp.toFixed(2)) : undefined,
-          discountPercent,
+        const updated = await updateProductPrice(product.id, parsedPrice, parsedMrp, {
+          updateMrp: true,
         });
         onNotify(
-          `Pricing updated to ₹${parsedPrice.toFixed(2)}${discountPercent > 0 ? ` (${discountPercent}% off)` : ''}. Past orders keep original prices.`,
+          `Pricing updated to ₹${updated.price}${updated.discountPercent > 0 ? ` (${updated.discountPercent}% off)` : ''}. Past orders keep original prices.`,
           'success'
         );
       } else {

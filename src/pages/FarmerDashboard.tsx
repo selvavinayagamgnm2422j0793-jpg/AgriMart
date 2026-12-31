@@ -36,6 +36,7 @@ import {
   fetchFarmerProducts,
   fetchFarmerSellerOrders,
   submitFarmerApplication,
+  subscribeFarmerProducts,
   subscribeOwnFarmerProfile,
   subscribeOwnStore,
   updateSellerOrderStatus,
@@ -163,6 +164,23 @@ export function FarmerDashboard({ initialTab, navigate }: FarmerDashboardProps) 
   useEffect(() => {
     void loadData();
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [firebaseUser?.uid]);
+
+  // Real-time listener for farmer's own products so stock and price changes sync immediately
+  useEffect(() => {
+    if (!firebaseUser?.uid) return;
+    const unsubProducts = subscribeFarmerProducts(
+      firebaseUser.uid,
+      (list) => {
+        setProducts(list);
+      },
+      (err) => {
+        console.warn('Farmer products live sync warning:', err.message);
+      }
+    );
+    return () => {
+      unsubProducts();
+    };
   }, [firebaseUser?.uid]);
 
   // Seed only real identity fields into recovery form when available

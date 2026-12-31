@@ -1,6 +1,7 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -187,6 +188,46 @@ export async function fetchActiveProducts(max = 60): Promise<Product[]> {
     console.warn('Could not load active products:', err);
     return [];
   }
+}
+
+export function subscribeActiveProducts(
+  max = 80,
+  onData: (products: Product[]) => void,
+  onError?: (error: Error) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'products'),
+    where('status', '==', 'active'),
+    limit(max)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Product, 'id'>) })));
+    },
+    (err) => {
+      console.error('Real-time active products listener error:', err instanceof Error ? err.message : err);
+      onError?.(new Error(formatFirestoreUserError(err, 'products')));
+    }
+  );
+}
+
+export function subscribeAdminProducts(
+  max = 200,
+  onData: (products: Product[]) => void,
+  onError?: (error: Error) => void
+): Unsubscribe {
+  const q = query(collection(db, 'products'), limit(max));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Product, 'id'>) })));
+    },
+    (err) => {
+      console.error('Real-time admin products listener error:', err instanceof Error ? err.message : err);
+      onError?.(new Error(formatFirestoreUserError(err, 'products')));
+    }
+  );
 }
 
 export async function fetchApprovedStores(max = 40): Promise<Store[]> {
@@ -570,6 +611,24 @@ export async function fetchFarmerProducts(sellerId: string): Promise<Product[]> 
   }
 }
 
+export function subscribeFarmerProducts(
+  sellerId: string,
+  onData: (products: Product[]) => void,
+  onError?: (error: Error) => void
+): Unsubscribe {
+  const q = query(collection(db, 'products'), where('sellerId', '==', sellerId), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Product, 'id'>) })));
+    },
+    (err) => {
+      console.error('Real-time farmer products listener error:', err instanceof Error ? err.message : err);
+      onError?.(new Error(formatFirestoreUserError(err, 'products')));
+    }
+  );
+}
+
 export async function updateStoreDetails(
   sellerId: string,
   payload: {
@@ -713,11 +772,40 @@ export async function updateProduct(
   }
 }
 
-export async function updateProductStock(productId: string, stock: number): Promise<void> {
-  const nextStock = Math.floor(Number(stock));
-  if (!Number.isFinite(nextStock) || nextStock < 0) {
+const MAX_PRODUCT_STOCK = 1000000;
+const MAX_PRODUCT_PRICE = 500000;
+
+export function parseValidatedStockInput(raw: string | number | undefined): number {
+  if (raw === undefined || (typeof raw === 'string' && raw.trim() === '')) {
+    throw new Error('Enter a stock quantity (0 or greater).');
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num) || Number.isNaN(num)) {
+    throw new Error('Enter a valid non-negative stock quantity.');
+  }
+  if (num < 0) {
     throw new Error('Stock quantity cannot be negative.');
   }
+  const floored = Math.floor(num);
+  if (floored > MAX_PRODUCT_STOCK) {
+    throw new Error(`Stock quantity cannot exceed ${MAX_PRODUCT_STOCK.toLocaleString('en-IN')}.`);
+  }
+  return floored;
+}
+
+export async function updateProductStock(
+  productId: string,
+  stock: number,
+  options?: { allowAdminOverride?: boolean }
+): Promise<number> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Please sign in with your verified farmer account before updating stock.');
+  }
+  if (!currentUser.emailVerified) {
+    throw new Error('Please verify your email address before updating product stock.');
+  }
+  const nextStock = parseValidatedStockInput(stock);
   try {
     await runTransaction(db, async (tx) => {
       const refDoc = doc(db, 'products', productId);
@@ -725,19 +813,44 @@ export async function updateProductStock(productId: string, stock: number): Prom
       if (!snap.exists()) {
         throw new Error('Product not found.');
       }
+      const data = snap.data() as { sellerId?: string };
+      if (data.sellerId && data.sellerId !== currentUser.uid && !options?.allowAdminOverride) {
+        throw new Error('You can only update stock for your own products.');
+      }
       tx.update(refDoc, {
         stock: nextStock,
         updatedAt: serverTimestamp(),
       });
     });
+    return nextStock;
   } catch (err) {
-    if (err instanceof Error && !err.message.includes('permission')) throw err;
+    const code =
+      err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+        ? (err as { code: string }).code.toLowerCase()
+        : '';
+    if (
+      code !== 'permission-denied' &&
+      !(err instanceof Error && err.message.toLowerCase().includes('missing or insufficient permissions'))
+    ) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.UPDATE, `products/${productId}`);
   }
 }
 
-export async function adjustProductStockDelta(productId: string, delta: number): Promise<number> {
-  const step = Math.floor(Number(delta));
+export async function adjustProductStockDelta(
+  productId: string,
+  delta: number,
+  options?: { allowAdminOverride?: boolean }
+): Promise<number> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Please sign in with your verified farmer account before updating stock.');
+  }
+  if (!currentUser.emailVerified) {
+    throw new Error('Please verify your email address before updating product stock.');
+  }
+  const step = Math.trunc(Number(delta));
   if (!Number.isFinite(step) || step === 0) {
     throw new Error('Enter a valid quantity change.');
   }
@@ -747,10 +860,17 @@ export async function adjustProductStockDelta(productId: string, delta: number):
       const refDoc = doc(db, 'products', productId);
       const snap = await tx.get(refDoc);
       if (!snap.exists()) throw new Error('Product not found.');
-      const current = Number(snap.data().stock || 0);
-      const next = current + step;
+      const data = snap.data() as { sellerId?: string; stock?: number };
+      if (data.sellerId && data.sellerId !== currentUser.uid && !options?.allowAdminOverride) {
+        throw new Error('You can only update stock for your own products.');
+      }
+      const current = Number(data.stock || 0);
+      const next = Math.floor(current + step);
       if (next < 0) {
         throw new Error('Stock quantity cannot become negative.');
+      }
+      if (next > MAX_PRODUCT_STOCK) {
+        throw new Error(`Stock quantity cannot exceed ${MAX_PRODUCT_STOCK.toLocaleString('en-IN')}.`);
       }
       updated = next;
       tx.update(refDoc, {
@@ -760,7 +880,16 @@ export async function adjustProductStockDelta(productId: string, delta: number):
     });
     return updated;
   } catch (err) {
-    if (err instanceof Error && !err.message.includes('permission')) throw err;
+    const code =
+      err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+        ? (err as { code: string }).code.toLowerCase()
+        : '';
+    if (
+      code !== 'permission-denied' &&
+      !(err instanceof Error && err.message.toLowerCase().includes('missing or insufficient permissions'))
+    ) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.UPDATE, `products/${productId}`);
   }
 }
@@ -768,22 +897,44 @@ export async function adjustProductStockDelta(productId: string, delta: number):
 export async function updateProductPrice(
   productId: string,
   newPrice: number,
-  currentMrp?: number
+  currentMrp?: number | null,
+  options?: { updateMrp?: boolean }
 ): Promise<{ price: number; discountPercent: number }> {
-  const cleanPrice = Number(newPrice);
-  if (!Number.isFinite(cleanPrice) || cleanPrice <= 0 || cleanPrice > 500000) {
-    throw new Error('Selling price must be a positive number.');
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Please sign in with your verified farmer account before updating prices.');
   }
-  const mrpVal = currentMrp && Number.isFinite(currentMrp) ? Number(currentMrp) : 0;
+  if (!currentUser.emailVerified) {
+    throw new Error('Please verify your email address before updating product prices.');
+  }
+  const cleanPrice = Number(newPrice);
+  if (!Number.isFinite(cleanPrice) || cleanPrice <= 0 || cleanPrice > MAX_PRODUCT_PRICE) {
+    throw new Error('Selling price must be a positive number up to ₹5,00,000.');
+  }
+  const mrpVal =
+    currentMrp !== undefined && currentMrp !== null && Number.isFinite(Number(currentMrp))
+      ? Number(currentMrp)
+      : 0;
+  if (mrpVal < 0 || mrpVal > MAX_PRODUCT_PRICE) {
+    throw new Error('Market price must be between ₹0 and ₹5,00,000.');
+  }
+  const roundedPrice = Number(cleanPrice.toFixed(2));
+  const roundedMrp = Number(mrpVal.toFixed(2));
   const discountPercent =
-    mrpVal > cleanPrice ? Math.min(100, Math.round(((mrpVal - cleanPrice) / mrpVal) * 100)) : 0;
+    roundedMrp > roundedPrice
+      ? Math.min(100, Math.round(((roundedMrp - roundedPrice) / roundedMrp) * 100))
+      : 0;
+  const payload: Record<string, unknown> = {
+    price: roundedPrice,
+    discountPercent,
+    updatedAt: serverTimestamp(),
+  };
+  if (options?.updateMrp) {
+    payload.mrp = roundedMrp > 0 ? roundedMrp : deleteField();
+  }
   try {
-    await updateDoc(doc(db, 'products', productId), {
-      price: Number(cleanPrice.toFixed(2)),
-      discountPercent,
-      updatedAt: serverTimestamp(),
-    });
-    return { price: Number(cleanPrice.toFixed(2)), discountPercent };
+    await updateDoc(doc(db, 'products', productId), payload);
+    return { price: roundedPrice, discountPercent };
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `products/${productId}`);
   }
