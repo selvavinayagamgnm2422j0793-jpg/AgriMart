@@ -72,6 +72,10 @@ export default async function handler(req: NodeApiRequest, res: NodeApiResponse)
     sendJson(res, 200, signedPayload);
   } catch (err) {
     if (err instanceof CloudinaryHttpError) {
+      console.warn(
+        '[cloudinary/sign-upload] Request rejected',
+        JSON.stringify({ status: err.status, reason: err.message })
+      );
       sendJson(res, err.status, { error: err.message });
       return;
     }

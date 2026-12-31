@@ -111,6 +111,7 @@ export async function uploadImageToCloudinary(
   try {
     signResp = await fetch('/api/cloudinary/sign-upload', {
       method: 'POST',
+      cache: 'no-store',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${idToken}`,
@@ -174,6 +175,7 @@ export async function uploadImageToCloudinary(
           timestamp: signData.timestamp,
         });
 
+  const sentSignedParams: Record<string, string> = {};
   for (const [key, value] of signedEntries) {
     if (
       nonSignableKeys.has(key) ||
@@ -183,8 +185,15 @@ export async function uploadImageToCloudinary(
     ) {
       continue;
     }
-    formData.append(key, String(value));
+    const strValue = String(value);
+    sentSignedParams[key] = strValue;
+    formData.append(key, strValue);
   }
+
+  const sentStringToSign = Object.keys(sentSignedParams)
+    .sort((a, b) => a.localeCompare(b))
+    .map((key) => `${key}=${sentSignedParams[key]}`.replace(/&/g, '%26'))
+    .join('&');
 
   return new Promise<ProductImageAsset>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -216,10 +225,41 @@ export async function uploadImageToCloudinary(
 
       if (xhr.status < 200 || xhr.status >= 300) {
         const rawErr = parsed.error?.message || '';
-        const friendlyErr = rawErr.toLowerCase().includes('invalid signature')
-          ? 'Cloudinary rejected the upload signature. Verify CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET match your Cloudinary account in Vercel (with no extra quotes or spaces) and redeploy.'
-          : rawErr || `Failed to upload "${file.name}" (HTTP ${xhr.status}).`;
-        reject(new Error(friendlyErr));
+        const isInvalidSig = rawErr.toLowerCase().includes('invalid signature');
+        if (isInvalidSig) {
+          const match = /String to sign - '([^']*)'/i.exec(rawErr);
+          const cloudinaryStringToSign = match ? match[1] : null;
+          const paramsMatch =
+            cloudinaryStringToSign !== null
+              ? cloudinaryStringToSign === sentStringToSign
+              : null;
+
+          // Safe credential-free diagnostic log (no api_key, api_secret, signature, or tokens)
+          console.error('[cloudinary/upload] Invalid Signature diagnostic:', {
+            cloudName: signData.cloudName,
+            httpStatus: xhr.status,
+            sentSignedKeys: Object.keys(sentSignedParams).sort(),
+            hasBackendUploadParams: Boolean(signData.uploadParams),
+            paramsMatch,
+            sentStringToSign,
+            cloudinaryStringToSign,
+          });
+
+          const diagnosticHint =
+            paramsMatch === false
+              ? ' Signed parameters did not match what Cloudinary received — check that the latest Vercel deployment is live.'
+              : paramsMatch === true
+                ? ' Signed parameters matched exactly, which indicates CLOUDINARY_API_SECRET does not match CLOUDINARY_API_KEY / CLOUDINARY_CLOUD_NAME in Vercel.'
+                : '';
+
+          reject(
+            new Error(
+              `Cloudinary rejected the upload signature.${diagnosticHint} Verify CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET in Vercel and redeploy.`
+            )
+          );
+          return;
+        }
+        reject(new Error(rawErr || `Failed to upload "${file.name}" (HTTP ${xhr.status}).`));
         return;
       }
 
@@ -257,6 +297,7 @@ export async function deleteCloudinaryImage(publicId: string): Promise<boolean> 
     const idToken = await getBearerToken();
     const resp = await fetch('/api/cloudinary/delete', {
       method: 'POST',
+      cache: 'no-store',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${idToken}`,

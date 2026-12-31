@@ -88,30 +88,88 @@ const NON_SIGNABLE_PARAMS = new Set([
 ]);
 
 function normalizeEnvValue(raw?: string): string {
-  const trimmed = (raw || '').trim();
-  if (trimmed.length >= 2) {
-    const first = trimmed[0];
-    const last = trimmed[trimmed.length - 1];
-    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
-      return trimmed.slice(1, -1).trim();
+  let value = (raw || '')
+    .trim()
+    .replace(/^(?:\\r|\\n)+|(?:\\r|\\n)+$/g, '')
+    .trim();
+  if (value.length >= 2) {
+    const first = value[0];
+    const last = value[value.length - 1];
+    const matchingStraight = (first === '"' && last === '"') || (first === "'" && last === "'");
+    const matchingSmart = (first === '\u201c' && last === '\u201d') || (first === '\u2018' && last === '\u2019');
+    if (matchingStraight || matchingSmart) {
+      value = value.slice(1, -1).trim();
     }
   }
-  return trimmed;
+  return value;
 }
 
-export function getCloudinaryConfig(): CloudinaryConfig | null {
-  const cloudName = normalizeEnvValue(process.env.CLOUDINARY_CLOUD_NAME);
-  const apiKey = normalizeEnvValue(process.env.CLOUDINARY_API_KEY);
-  const apiSecret = normalizeEnvValue(process.env.CLOUDINARY_API_SECRET);
+interface CloudinaryEnvDiagnostics {
+  apiKeyLength: number;
+  apiKeyIsNumeric: boolean;
+  apiSecretLength: number;
+  hadFormattingCleanup: boolean;
+  hasCloudinaryUrlEnv: boolean;
+}
+
+function getCloudinaryConfigWithDiagnostics(): {
+  config: CloudinaryConfig;
+  diagnostics: CloudinaryEnvDiagnostics;
+} | null {
+  const rawCloudName = process.env.CLOUDINARY_CLOUD_NAME || '';
+  const rawApiKey = process.env.CLOUDINARY_API_KEY || '';
+  const rawApiSecret = process.env.CLOUDINARY_API_SECRET || '';
+
+  const cloudName = normalizeEnvValue(rawCloudName);
+  const apiKey = normalizeEnvValue(rawApiKey);
+  const apiSecret = normalizeEnvValue(rawApiSecret);
 
   if (!cloudName || !apiKey || !apiSecret) {
     return null;
   }
-  return { cloudName, apiKey, apiSecret };
+
+  if (/\s|\//.test(cloudName)) {
+    throw new CloudinaryHttpError(
+      503,
+      'CLOUDINARY_CLOUD_NAME contains invalid whitespace or slashes. Set it to your exact Cloudinary cloud name (e.g. h38gul9n).'
+    );
+  }
+  if (apiSecret.startsWith('cloudinary://') || apiSecret.startsWith('CLOUDINARY_API_SECRET=')) {
+    throw new CloudinaryHttpError(
+      503,
+      'CLOUDINARY_API_SECRET must contain only the API secret value, not a full CLOUDINARY_URL or variable-name prefix.'
+    );
+  }
+  if (apiKey.startsWith('cloudinary://') || apiKey.startsWith('CLOUDINARY_API_KEY=')) {
+    throw new CloudinaryHttpError(
+      503,
+      'CLOUDINARY_API_KEY must contain only the numeric API key value, not a full CLOUDINARY_URL or variable-name prefix.'
+    );
+  }
+
+  return {
+    config: { cloudName, apiKey, apiSecret },
+    diagnostics: {
+      apiKeyLength: apiKey.length,
+      apiKeyIsNumeric: /^[0-9]+$/.test(apiKey),
+      apiSecretLength: apiSecret.length,
+      hadFormattingCleanup:
+        rawCloudName !== cloudName || rawApiKey !== apiKey || rawApiSecret !== apiSecret,
+      hasCloudinaryUrlEnv: Boolean((process.env.CLOUDINARY_URL || '').trim()),
+    },
+  };
+}
+
+export function getCloudinaryConfig(): CloudinaryConfig | null {
+  return getCloudinaryConfigWithDiagnostics()?.config || null;
 }
 
 export function isCloudinaryConfigured(): boolean {
-  return getCloudinaryConfig() !== null;
+  try {
+    return getCloudinaryConfigWithDiagnostics() !== null;
+  } catch {
+    return false;
+  }
 }
 
 export function loadFirebaseProjectConfig(): FirebaseProjectConfig {
@@ -389,7 +447,20 @@ export function buildSignableCloudinaryParams(
     }
     clean[key] = normalized;
   }
-  return clean;
+  return Object.freeze(clean);
+}
+
+export const CLOUDINARY_SIGNATURE_ALGORITHM = 'sha1' as const;
+export const CLOUDINARY_SIGNATURE_VERSION = 2 as const;
+
+export function buildExpectedStringToSign(
+  params: Record<string, string | number>
+): string {
+  return Object.keys(params)
+    .sort((a, b) => a.localeCompare(b))
+    .filter((key) => !NON_SIGNABLE_PARAMS.has(key) && params[key] !== undefined && params[key] !== '')
+    .map((key) => `${key}=${String(params[key])}`.replace(/&/g, '%26'))
+    .join('&');
 }
 
 export function signCloudinaryParams(
@@ -411,6 +482,8 @@ export function signCloudinaryParams(
       api_key: normalizeEnvValue(apiKey),
       api_secret: cleanSecret,
       secure: true,
+      signature_algorithm: CLOUDINARY_SIGNATURE_ALGORITHM,
+      signature_version: CLOUDINARY_SIGNATURE_VERSION,
     });
   }
   const signable = buildSignableCloudinaryParams(params);
@@ -465,13 +538,15 @@ export async function createSignedCloudinaryUpload(
   authorizationHeader: string | undefined | string[],
   rawBody: unknown
 ): Promise<SignedUploadPayload> {
-  const config = getCloudinaryConfig();
-  if (!config) {
+  const loaded = getCloudinaryConfigWithDiagnostics();
+  if (!loaded) {
+    console.warn('[cloudinary/sign-upload] Missing one or more server env vars (CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET).');
     throw new CloudinaryHttpError(
       503,
       'Cloudinary image uploads are not configured on the server yet. Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET in your server/Vercel environment variables.'
     );
   }
+  const { config, diagnostics } = loaded;
 
   const user = await verifyFirebaseIdTokenFromHeader(authorizationHeader);
   if (!user) {
@@ -522,7 +597,7 @@ export async function createSignedCloudinaryUpload(
     input.purpose === 'verification' ? 'auto' : 'image';
   const timestamp = Math.floor(Date.now() / 1000);
 
-  // Exact map of signable upload parameters (excludes file, api_key, cloud_name, resource_type, signature)
+  // Frozen exact map of signable upload parameters (excludes file, api_key, cloud_name, resource_type, signature)
   const uploadParams = buildSignableCloudinaryParams({
     allowed_formats: allowedFormats,
     folder,
@@ -535,6 +610,24 @@ export async function createSignedCloudinaryUpload(
     config.apiSecret,
     config.cloudName,
     config.apiKey
+  );
+
+  // Safe credential-free diagnostic log to pinpoint any Vercel env/parameter issues
+  console.info(
+    '[cloudinary/sign-upload] Signed upload request',
+    JSON.stringify({
+      cloudName: config.cloudName,
+      purpose: input.purpose,
+      resourceType,
+      folder,
+      timestamp,
+      signedKeys: Object.keys(uploadParams),
+      signaturePrefix: signature.slice(0, 8),
+      signatureAlgorithm: CLOUDINARY_SIGNATURE_ALGORITHM,
+      signatureVersion: CLOUDINARY_SIGNATURE_VERSION,
+      ...diagnostics,
+      uidPrefix: user.uid.slice(0, 8),
+    })
   );
 
   return {
@@ -557,13 +650,14 @@ export async function deleteCloudinaryAsset(
   authorizationHeader: string | undefined | string[],
   rawBody: unknown
 ): Promise<{ ok: true; publicId: string; result: string }> {
-  const config = getCloudinaryConfig();
-  if (!config) {
+  const loaded = getCloudinaryConfigWithDiagnostics();
+  if (!loaded) {
     throw new CloudinaryHttpError(
       503,
       'Cloudinary is not configured on the server. Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET in your server/Vercel environment variables.'
     );
   }
+  const { config, diagnostics } = loaded;
 
   const user = await verifyFirebaseIdTokenFromHeader(authorizationHeader);
   if (!user) {
@@ -611,6 +705,16 @@ export async function deleteCloudinaryAsset(
   };
 
   if (!resp.ok) {
+    console.warn(
+      '[cloudinary/delete] Destroy request failed',
+      JSON.stringify({
+        cloudName: config.cloudName,
+        httpStatus: resp.status,
+        errorMessage: payload.error?.message || 'unknown',
+        ...diagnostics,
+        uidPrefix: user.uid.slice(0, 8),
+      })
+    );
     throw new CloudinaryHttpError(
       resp.status >= 400 && resp.status < 600 ? resp.status : 502,
       payload.error?.message || 'Failed to delete image from Cloudinary.'
