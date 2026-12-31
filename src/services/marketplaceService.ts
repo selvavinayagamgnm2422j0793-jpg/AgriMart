@@ -1046,10 +1046,30 @@ function validateShippingAddressSnapshot(addr: ShippingAddressSnapshot): Shippin
 
 async function diagnoseCheckoutPermissionError(
   customerId: string,
-  productIds: string[],
-  mainOrderId: string
+  items: CartItem[],
+  mainOrderId: string,
+  summary: {
+    paymentMethod: string;
+    paymentStatus: string;
+    hasCoupon: boolean;
+    couponFormatOk: boolean;
+    groupCount: number;
+    itemCount: number;
+    subtotal?: number;
+    discount?: number;
+    shippingFee?: number;
+    tax?: number;
+    total?: number;
+  }
 ): Promise<void> {
   const currentUser = auth.currentUser;
+  const requiredProductFields = [
+    'sellerId', 'storeId', 'storeName', 'name', 'description',
+    'categoryId', 'categoryName', 'images', 'price', 'unit',
+    'stock', 'minOrderQty', 'maxOrderQty', 'organic', 'state',
+    'district', 'deliveryAvailable', 'status', 'rating',
+    'reviewCount', 'soldCount', 'createdAt', 'updatedAt',
+  ];
   const report: Record<string, unknown> = {
     stage: 'placeMultiVendorOrder',
     orderPath: `orders/${mainOrderId}`,
@@ -1060,6 +1080,14 @@ async function diagnoseCheckoutPermissionError(
     userDocExists: null,
     userDocStatus: null,
     userDocRole: null,
+    orderDocExists: null,
+    orderDocError: null,
+    cartDocExists: null,
+    cartDocKeys: null,
+    cartDocError: null,
+    settingsReadable: null,
+    codEnabled: null,
+    summary,
     productsChecked: [] as Array<Record<string, unknown>>,
   };
 
@@ -1081,23 +1109,65 @@ async function diagnoseCheckoutPermissionError(
     } catch (e) {
       report.userDocError = (e as { code?: string })?.code || 'read_failed';
     }
+    try {
+      const ordSnap = await getDoc(doc(db, 'orders', mainOrderId));
+      report.orderDocExists = ordSnap.exists();
+    } catch (e) {
+      report.orderDocError = (e as { code?: string })?.code || 'read_failed';
+    }
+    try {
+      const cartSnap = await getDoc(doc(db, 'carts', currentUser.uid));
+      report.cartDocExists = cartSnap.exists();
+      if (cartSnap.exists()) {
+        report.cartDocKeys = Object.keys(cartSnap.data() as Record<string, unknown>).sort();
+      }
+    } catch (e) {
+      report.cartDocError = (e as { code?: string })?.code || 'read_failed';
+    }
+    try {
+      const setSnap = await getDoc(doc(db, 'settings', 'marketplace'));
+      report.settingsReadable = setSnap.exists();
+      if (setSnap.exists()) {
+        report.codEnabled = Boolean((setSnap.data() as { codEnabled?: unknown }).codEnabled);
+      }
+    } catch (e) {
+      report.settingsReadable = (e as { code?: string })?.code || 'read_failed';
+    }
   }
 
   const productChecks: Array<Record<string, unknown>> = [];
-  for (const pid of productIds.slice(0, 10)) {
+  for (const item of items.slice(0, 10)) {
+    const pid = item.productId;
     try {
       const pSnap = await getDoc(doc(db, 'products', pid));
       if (!pSnap.exists()) {
         productChecks.push({ productId: pid, exists: false });
       } else {
         const d = pSnap.data() as Record<string, unknown>;
+        const missingFields = requiredProductFields.filter((f) => !(f in d));
+        const imgAssets = Array.isArray(d.imageAssets) ? d.imageAssets : null;
         productChecks.push({
           productId: pid,
           exists: true,
           status: d.status,
           stockType: typeof d.stock,
+          stockValue: typeof d.stock === 'number' ? d.stock : null,
           soldCountType: typeof d.soldCount,
+          soldCountValue: typeof d.soldCount === 'number' ? d.soldCount : null,
+          requestedQty: item.quantity,
           hasStoreName: typeof d.storeName === 'string' && d.storeName.length >= 2,
+          storeNameLen: typeof d.storeName === 'string' ? d.storeName.length : 0,
+          hasSellerId: typeof d.sellerId === 'string' && d.sellerId.length >= 1,
+          hasStoreId: typeof d.storeId === 'string' && d.storeId.length >= 1,
+          hasImageAssets: imgAssets !== null,
+          imageAssetsCount: imgAssets ? imgAssets.length : 0,
+          missingProductFields: missingFields,
+          extraImageAssetKeys:
+            imgAssets && imgAssets[0] && typeof imgAssets[0] === 'object'
+              ? Object.keys(imgAssets[0] as Record<string, unknown>).filter(
+                  (k) => k !== 'secure_url' && k !== 'public_id'
+                )
+              : [],
         });
       }
     } catch (e) {
@@ -1263,6 +1333,10 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
           }
         }
       }
+
+      // 5b. Read cart doc existence during the read phase so we choose tx.update vs tx.set cleanly
+      const cartRef = doc(db, 'carts', input.customerId);
+      const cartSnap = await tx.get(cartRef);
 
       let subtotal = 0;
       let totalItems = 0;
@@ -1580,11 +1654,19 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
       );
 
       // 10. Clear customer cart atomically ONLY after order writes succeed
-      tx.set(doc(db, 'carts', input.customerId), {
-        userId: input.customerId,
-        items: [],
-        updatedAt: serverTimestamp(),
-      });
+      if (cartSnap.exists()) {
+        tx.update(cartRef, {
+          userId: input.customerId,
+          items: [],
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(cartRef, {
+          userId: input.customerId,
+          items: [],
+          updatedAt: serverTimestamp(),
+        });
+      }
     });
 
     // Best-effort farmer notifications outside transaction (non-blocking)
@@ -1618,10 +1700,21 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
       errMsg.includes('missing or insufficient permissions');
 
     if (isPermErr) {
+      const rawCoupon = (input.couponCode || '').trim().toUpperCase().slice(0, 40);
       await diagnoseCheckoutPermissionError(
         input.customerId,
-        normalizedItems.map((i) => i.productId),
-        mainOrderId
+        normalizedItems,
+        mainOrderId,
+        {
+          paymentMethod: input.paymentMethod,
+          paymentStatus: input.paymentStatus,
+          hasCoupon: Boolean(rawCoupon),
+          couponFormatOk: !rawCoupon || /^[A-Za-z0-9_-]{1,40}$/.test(rawCoupon),
+          groupCount: groups.size,
+          itemCount: normalizedItems.reduce((sum, i) => sum + i.quantity, 0),
+          shippingFee: finalShippingFee,
+          total: finalTotal,
+        }
       ).catch(() => {});
       handleFirestoreError(err, OperationType.WRITE, `orders/${mainOrderId}`);
     }

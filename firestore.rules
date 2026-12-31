@@ -829,7 +829,7 @@ service cloud.firestore {
       allow update: if isValidId(productId) && (
         (isAdmin() && isValidProduct(incoming())) ||
         (
-          isOwner(existing().sellerId) && isApprovedFarmer() &&
+          ('sellerId' in existing()) && isOwner(existing().sellerId) && isApprovedFarmer() &&
           incoming().sellerId == existing().sellerId &&
           (!('storeId' in existing()) || incoming().storeId == existing().storeId) &&
           incoming().updatedAt == request.time &&
@@ -837,7 +837,7 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'updatedAt'])
         ) ||
         (
-          isOwner(existing().sellerId) && isApprovedFarmer() &&
+          ('sellerId' in existing()) && isOwner(existing().sellerId) && isApprovedFarmer() &&
           incoming().sellerId == existing().sellerId &&
           (!('storeId' in existing()) || incoming().storeId == existing().storeId) &&
           incoming().updatedAt == request.time &&
@@ -847,7 +847,7 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['price', 'mrp', 'discountPercent', 'updatedAt'])
         ) ||
         (
-          isOwner(existing().sellerId) && isApprovedFarmer() &&
+          ('sellerId' in existing()) && isOwner(existing().sellerId) && isApprovedFarmer() &&
           incoming().sellerId == existing().sellerId &&
           (!('storeId' in existing()) || incoming().storeId == existing().storeId) &&
           incoming().updatedAt == request.time &&
@@ -855,8 +855,8 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
         ) ||
         (
+          ('sellerId' in existing()) && isOwner(existing().sellerId) && isApprovedFarmer() &&
           isValidProduct(incoming()) &&
-          isOwner(existing().sellerId) && isApprovedFarmer() &&
           incoming().sellerId == existing().sellerId &&
           incoming().storeId == existing().storeId &&
           incoming().createdAt == existing().createdAt &&
@@ -871,7 +871,8 @@ service cloud.firestore {
         ) ||
         (
           isActiveUser() &&
-          existing().status == 'active' &&
+          ('status' in existing()) && existing().status == 'active' &&
+          ('stock' in existing()) && (existing().stock is int || existing().stock is float) &&
           isNonNegNum(incoming().stock) && incoming().stock <= 1000000 &&
           isNonNegNum(incoming().soldCount) &&
           incoming().stock < existing().stock &&
@@ -894,6 +895,7 @@ service cloud.firestore {
         ) ||
         (
           isActiveUser() &&
+          ('reviewCount' in existing()) && (existing().reviewCount is int || existing().reviewCount is float) &&
           isNonNegNum(incoming().rating) && incoming().rating <= 5 &&
           isNonNegNum(incoming().reviewCount) &&
           incoming().reviewCount == existing().reviewCount + 1 &&
@@ -909,7 +911,8 @@ service cloud.firestore {
       allow list: if isAdmin();
       allow create: if isValidId(userId) && isOwner(userId) && isActiveUser() && isValidCart(incoming()) &&
         incoming().userId == request.auth.uid && incoming().updatedAt == request.time;
-      allow update: if isValidId(userId) && isValidCart(incoming()) && isOwner(userId) && isActiveUser() &&
+      allow update: if isValidId(userId) && isOwner(userId) && isActiveUser() &&
+        isValidCart(incoming()) &&
         incoming().userId == request.auth.uid &&
         (!('userId' in existing()) || incoming().userId == existing().userId) && incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly(['userId', 'items', 'updatedAt']);
