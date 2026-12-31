@@ -20,7 +20,10 @@ import {
   Trash2,
   Truck,
   Users,
+  ShieldCheck,
+  Wallet,
 } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
 import {
   Bar,
   BarChart,
@@ -31,6 +34,7 @@ import {
   YAxis,
 } from 'recharts';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { DashboardSidebar, type SidebarEntry } from '../components/DashboardSidebar';
 import { auth } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useMarketplace } from '../context/MarketplaceContext';
@@ -103,7 +107,8 @@ interface AdminDashboardProps {
 }
 
 export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashboardProps) {
-  const { firebaseUser, isAdmin } = useAuth();
+  const { t } = useTranslation();
+  const { firebaseUser, profile, isAdmin } = useAuth();
   const { settings: liveSettings, refreshCatalog, pushToast } = useMarketplace();
   const [tab, setTab] = useState(initialTab);
   const [loading, setLoading] = useState(true);
@@ -648,35 +653,101 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
     pushToast('Marketplace settings updated.', 'success');
   };
 
-  const navItems = [
-    { id: 'overview', label: 'Analytics Overview', Icon: LayoutDashboard },
-    { id: 'reports', label: 'View Reports', Icon: FileText },
-    { id: 'farmers', label: `Farmers (${metrics.pendingFarmers} pending)`, Icon: Sprout },
-    { id: 'orders', label: `Orders & Refunds (${orders.length})`, Icon: ShoppingBag },
+  const navItems: SidebarEntry[] = [
+    { id: 'overview', label: t('analyticsOverview'), Icon: LayoutDashboard },
+    { id: 'reports', label: t('viewReports'), Icon: FileText },
     {
-      id: 'delivery',
-      label:
-        metrics.pendingPartners > 0
-          ? `Delivery Partners (${metrics.pendingPartners} pending)`
-          : `Delivery Partners (${partners.length})`,
-      Icon: Truck,
+      type: 'group',
+      id: 'marketplace',
+      label: t('navGroupMarketplace'),
+      Icon: Sprout,
+      badge: metrics.pendingFarmers > 0 ? metrics.pendingFarmers : undefined,
+      badgeAlert: metrics.pendingFarmers > 0,
+      children: [
+        {
+          id: 'farmers',
+          label: t('farmersLabel'),
+          Icon: Sprout,
+          badge: metrics.pendingFarmers > 0 ? metrics.pendingFarmers : undefined,
+          badgeAlert: metrics.pendingFarmers > 0,
+        },
+        {
+          id: 'products',
+          label: t('manageProducts'),
+          Icon: Boxes,
+          badge: products.length > 0 ? products.length : undefined,
+        },
+        {
+          id: 'categories',
+          label: t('categoriesLabel'),
+          Icon: BarChart3,
+          badge: categories.length > 0 ? categories.length : undefined,
+        },
+      ],
     },
-    { id: 'products', label: `Manage Products (${products.length})`, Icon: Boxes },
-    { id: 'categories', label: `Categories (${categories.length})`, Icon: BarChart3 },
-    { id: 'finance', label: 'Commissions & Payouts', Icon: IndianRupee },
-    { id: 'coupons', label: 'Coupons', Icon: Tag },
-    { id: 'users', label: `Manage Users (${users.length})`, Icon: Users },
-    { id: 'support', label: `Support (${tickets.length})`, Icon: LifeBuoy },
-    { id: 'settings', label: 'Settings & Setup', Icon: Settings },
-    { id: 'audit', label: 'Audit Logs', Icon: FileText },
+    {
+      type: 'group',
+      id: 'orders-delivery',
+      label: t('navGroupOrders'),
+      Icon: Truck,
+      badge: metrics.pendingPartners > 0 ? metrics.pendingPartners : undefined,
+      badgeAlert: metrics.pendingPartners > 0,
+      children: [
+        {
+          id: 'orders',
+          label: t('ordersRefunds'),
+          Icon: ShoppingBag,
+          badge: orders.length > 0 ? orders.length : undefined,
+        },
+        {
+          id: 'delivery',
+          label: t('deliveryPartners'),
+          Icon: Truck,
+          badge: metrics.pendingPartners > 0 ? metrics.pendingPartners : partners.length,
+          badgeAlert: metrics.pendingPartners > 0,
+        },
+      ],
+    },
+    {
+      type: 'group',
+      id: 'finance-offers',
+      label: t('navGroupFinance'),
+      Icon: Wallet,
+      children: [
+        { id: 'finance', label: t('commissionsPayouts'), Icon: IndianRupee },
+        { id: 'coupons', label: t('couponsLabel'), Icon: Tag },
+      ],
+    },
+    {
+      type: 'group',
+      id: 'administration',
+      label: t('navGroupSystem'),
+      Icon: ShieldCheck,
+      children: [
+        {
+          id: 'users',
+          label: t('manageUsers'),
+          Icon: Users,
+          badge: users.length > 0 ? users.length : undefined,
+        },
+        {
+          id: 'support',
+          label: t('support'),
+          Icon: LifeBuoy,
+          badge: tickets.length > 0 ? tickets.length : undefined,
+        },
+        { id: 'settings', label: t('settingsSetup'), Icon: Settings },
+        { id: 'audit', label: t('auditLogs'), Icon: FileText },
+      ],
+    },
   ];
 
   return (
-    <main className="max-w-[1400px] mx-auto px-4 lg:px-6 py-8">
+    <main className="max-w-[1440px] mx-auto px-4 lg:px-6 py-6 sm:py-8 overflow-x-clip">
       <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="font-display text-2xl sm:text-3xl font-bold text-forest-900">
-            Admin Marketplace Console
+            {t('adminConsole')}
           </h1>
           <p className="text-sm text-charcoal-500 mt-0.5">
             Verify farmers, manage orders, configure commissions, and oversee AgriMart operations.
@@ -693,29 +764,18 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
         </button>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-[252px_1fr] gap-8 items-start">
-        <aside className="bg-forest-900 text-white rounded-2xl p-3 space-y-1 shadow-md lg:sticky lg:top-24">
-          <div className="px-3.5 py-2.5 mb-1 border-b border-white/10">
-            <p className="text-xs font-semibold text-mint-100">Admin Navigation</p>
-          </div>
-          {navItems.map(({ id, label, Icon }) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setTab(id)}
-              className={`w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-sm font-medium cursor-pointer transition-all duration-150 ${
-                tab === id
-                  ? 'bg-leaf-500 text-forest-950 font-semibold shadow-sm'
-                  : 'text-white/85 hover:bg-forest-800 hover:text-white'
-              }`}
-            >
-              <Icon className="w-4 h-4 shrink-0" />
-              <span className="truncate">{label}</span>
-            </button>
-          ))}
-        </aside>
+      <div className="flex flex-col md:flex-row gap-6 lg:gap-7 items-start min-w-0">
+        <DashboardSidebar
+          ariaLabel={t('adminNavigation')}
+          title={t('adminNavigation')}
+          subtitle={profile?.fullName || 'AgriMart Console'}
+          items={navItems}
+          activeId={tab}
+          onSelect={(nextId) => setTab(nextId)}
+          variant="embedded"
+        />
 
-        <section className="min-w-0 space-y-6">
+        <section className="flex-1 min-w-0 w-full space-y-6 transition-all duration-300">
           {loading ? (
             <div className="h-64 bg-canvas-50 rounded-2xl animate-pulse" />
           ) : (

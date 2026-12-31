@@ -5,6 +5,7 @@ import {
   Boxes,
   CheckCircle2,
   Clock,
+  Globe,
   IndianRupee,
   Leaf,
   LogOut,
@@ -19,7 +20,9 @@ import {
   User,
   X,
 } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { DashboardSidebar, type SidebarEntry } from '../components/DashboardSidebar';
 import { ProductFormSection } from '../components/farmer/ProductFormSection';
 import {
   ProductManagementSection,
@@ -32,6 +35,8 @@ import {
 } from '../constants/indiaLocations';
 import { useAuth } from '../context/AuthContext';
 import { useMarketplace } from '../context/MarketplaceContext';
+import { useSidebar } from '../context/SidebarContext';
+import { setAppLanguage } from '../i18n';
 import {
   fetchFarmerProducts,
   fetchFarmerSellerOrders,
@@ -85,8 +90,11 @@ export function FarmerDashboard({ initialTab, navigate }: FarmerDashboardProps) 
         ? 'out-of-stock'
         : 'all'
   );
+  const { t, i18n } = useTranslation();
+  const { handleHeaderToggle, mobileOpen: sidebarMobileOpen, closeMobile, collapsed: sidebarCollapsed } =
+    useSidebar();
+  const currentLang = i18n.language === 'ta' ? 'ta' : 'en';
   const [highlightProductId, setHighlightProductId] = useState<string | null>(null);
-  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
 
   const [farmerProfile, setFarmerProfile] = useState<FarmerProfile | null>(null);
@@ -142,7 +150,7 @@ export function FarmerDashboard({ initialTab, navigate }: FarmerDashboardProps) 
     if (filter) setProductViewFilter(filter);
     setHighlightProductId(null);
     setTab(next);
-    setMobileNavOpen(false);
+    closeMobile();
     navigate({ page: 'farmer', tab: next === 'add-product' ? undefined : next });
   };
 
@@ -356,7 +364,7 @@ export function FarmerDashboard({ initialTab, navigate }: FarmerDashboardProps) 
     setEditingProduct(p);
     setLastSavedNotice(null);
     setTab('add-product');
-    setMobileNavOpen(false);
+    closeMobile();
     navigate({ page: 'farmer' });
   };
 
@@ -491,173 +499,144 @@ export function FarmerDashboard({ initialTab, navigate }: FarmerDashboardProps) 
     }
   };
 
-  // EXACTLY the 7 requested farmer navigation items
-  const navItems: {
-    id: FarmerTab;
-    label: string;
-    count?: number;
-    Icon: typeof Plus;
-  }[] = [
-    { id: 'add-product', label: 'Add Product', Icon: Plus },
-    { id: 'products', label: 'My Products', count: nonArchivedProducts.length, Icon: Boxes },
-    { id: 'stock', label: 'Manage Stock', Icon: Package },
-    { id: 'price', label: 'Manage Price', Icon: IndianRupee },
-    { id: 'orders', label: 'View Orders', count: orders.length, Icon: ShoppingBag },
-    { id: 'profile', label: 'My Profile', Icon: User },
+  // EXACTLY the requested farmer navigation items
+  const navItems: SidebarEntry[] = [
+    { id: 'add-product', label: t('addProduct'), Icon: Plus },
+    { id: 'products', label: t('myProducts'), badge: nonArchivedProducts.length, Icon: Boxes },
+    { id: 'stock', label: t('manageStock'), Icon: Package },
+    { id: 'price', label: t('managePrice'), Icon: IndianRupee },
+    { id: 'orders', label: t('viewOrders'), badge: orders.length, Icon: ShoppingBag },
+    { id: 'profile', label: t('myProfile'), Icon: User },
   ];
 
   const activeTitle =
     tab === 'add-product'
       ? editingProduct
-        ? 'Edit Product'
-        : 'Add Product'
-      : navItems.find((i) => i.id === tab)?.label || 'Farmer Dashboard';
-
-  const sidebarContent = (
-    <div className="flex flex-col h-full bg-[#174D32] text-white">
-      {/* Brand Header */}
-      <div className="px-5 py-5 border-b border-white/10">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-[#78A85A] text-white flex items-center justify-center shrink-0">
-              <Leaf className="w-5 h-5" />
-            </div>
-            <div>
-              <p className="font-display text-base font-bold leading-none">AgriMart</p>
-              <p className="text-[11px] text-[#DCEED8]/80 mt-0.5">Farmer Portal</p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => setMobileNavOpen(false)}
-            aria-label="Close menu"
-            className="lg:hidden p-1.5 rounded-lg text-white/80 hover:bg-white/10 cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-
-        <div className="mt-4 flex items-center gap-3 p-3 rounded-2xl bg-white/10 border border-white/10">
-          <div className="w-10 h-10 rounded-xl bg-[#F4E9D2] text-[#174D32] font-display font-bold text-sm flex items-center justify-center shrink-0">
-            {farmerInitials || 'FM'}
-          </div>
-          <div className="min-w-0 flex-1">
-            <p className="text-sm font-bold text-white truncate">{farmerDisplayName}</p>
-            <p className="text-[11px] text-[#DCEED8]/80 truncate">{farmDisplayName}</p>
-          </div>
-        </div>
-      </div>
-
-      {/* Focused Farmer Navigation */}
-      <nav aria-label="Farmer Dashboard navigation" className="flex-1 px-3 py-4 space-y-1.5 overflow-y-auto">
-        {navItems.map(({ id, label, count, Icon }) => {
-          const isSelected = tab === id;
-          return (
-            <button
-              key={id}
-              type="button"
-              onClick={() => switchTab(id, id === 'products' ? 'all' : undefined)}
-              className={`w-full flex items-center justify-between gap-2 px-4 py-3 rounded-xl text-sm font-semibold cursor-pointer transition-all ${
-                isSelected
-                  ? 'bg-[#DCEED8] text-[#174D32] shadow-sm'
-                  : 'text-white/85 hover:bg-white/10 hover:text-white'
-              }`}
-            >
-              <span className="flex items-center gap-3 min-w-0">
-                <Icon
-                  className={`w-4 h-4 shrink-0 ${
-                    isSelected ? 'text-[#174D32]' : 'text-[#78A85A]'
-                  }`}
-                />
-                <span className="truncate">{label}</span>
-              </span>
-              {typeof count === 'number' && (
-                <span
-                  className={`px-2 py-0.5 rounded-lg text-xs font-bold tabular-nums ${
-                    isSelected ? 'bg-[#174D32] text-white' : 'bg-white/15 text-white'
-                  }`}
-                >
-                  {count}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </nav>
-
-      {/* Logout Button */}
-      <div className="p-3 border-t border-white/10">
-        <button
-          type="button"
-          onClick={() => setLogoutConfirmOpen(true)}
-          className="w-full flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-semibold text-white/85 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-        >
-          <LogOut className="w-4 h-4 text-[#78A85A]" />
-          <span>Logout</span>
-        </button>
-      </div>
-    </div>
-  );
+        ? t('editProduct')
+        : t('addProduct')
+      : navItems.find((i) => i.id === tab)?.label || t('farmerDashboard');
 
   return (
-    <div className="min-h-screen flex bg-[#DCEED8]/35 text-[#174D32]">
-      {/* Desktop Fixed Sidebar */}
-      <aside className="hidden lg:block w-[264px] shrink-0 sticky top-0 h-screen shadow-lg shadow-[#174D32]/10">
-        {sidebarContent}
-      </aside>
-
-      {/* Mobile Drawer Sidebar */}
-      <AnimatePresence>
-        {mobileNavOpen && (
-          <div className="lg:hidden fixed inset-0 z-50 flex">
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              className="fixed inset-0 bg-[#174D32]/50 backdrop-blur-[2px]"
-              onClick={() => setMobileNavOpen(false)}
-              aria-hidden="true"
-            />
-            <motion.aside
-              initial={{ x: -280 }}
-              animate={{ x: 0 }}
-              exit={{ x: -280 }}
-              transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-              className="relative w-72 max-w-[85vw] h-full shadow-2xl z-10"
+    <div className="min-h-screen flex bg-[#DCEED8]/35 text-[#174D32] overflow-x-clip">
+      <DashboardSidebar
+        ariaLabel={t('farmerNavigation')}
+        title="AgriMart"
+        subtitle={t('farmerPortal')}
+        items={navItems}
+        activeId={tab}
+        onSelect={(nextId) => {
+          const typed = nextId as FarmerTab;
+          switchTab(typed, typed === 'products' ? 'all' : undefined);
+        }}
+        variant="portal"
+        headerSlot={(isCollapsedMode, isMobileDrawer) => (
+          <div className="space-y-3">
+            <div
+              className={`flex items-center gap-2 ${
+                isCollapsedMode ? 'justify-center' : 'justify-between'
+              }`}
             >
-              {sidebarContent}
-            </motion.aside>
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-leaf-500 text-white flex items-center justify-center shrink-0 shadow-sm">
+                  <Leaf className="w-5 h-5" />
+                </div>
+                {!isCollapsedMode && (
+                  <div className="min-w-0">
+                    <p className="font-display text-base font-bold leading-none text-white">
+                      AgriMart
+                    </p>
+                    <p className="text-[11px] text-mint-100/80 mt-0.5 truncate">
+                      {t('farmerPortal')}
+                    </p>
+                  </div>
+                )}
+              </div>
+              {isMobileDrawer && (
+                <button
+                  type="button"
+                  onClick={closeMobile}
+                  aria-label={t('closeMenu')}
+                  className="p-1.5 rounded-xl bg-white/10 text-white hover:bg-white/20 cursor-pointer shrink-0"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              )}
+            </div>
+
+            {isCollapsedMode ? (
+              <div
+                title={`${farmerDisplayName} · ${farmDisplayName}`}
+                className="w-10 h-10 mx-auto rounded-xl bg-earth-100 text-forest-900 font-display font-bold text-xs flex items-center justify-center shadow-sm"
+              >
+                {farmerInitials || 'FM'}
+              </div>
+            ) : (
+              <div className="flex items-center gap-3 p-3 rounded-2xl bg-white/10 border border-white/10">
+                <div className="w-10 h-10 rounded-xl bg-earth-100 text-forest-900 font-display font-bold text-sm flex items-center justify-center shrink-0">
+                  {farmerInitials || 'FM'}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-bold text-white truncate">{farmerDisplayName}</p>
+                  <p className="text-[11px] text-mint-100/80 truncate">{farmDisplayName}</p>
+                </div>
+              </div>
+            )}
           </div>
         )}
-      </AnimatePresence>
+        footerSlot={(isCollapsedMode) => (
+          <button
+            type="button"
+            onClick={() => setLogoutConfirmOpen(true)}
+            aria-label={t('logout')}
+            title={isCollapsedMode ? t('logout') : undefined}
+            className={`w-full h-11 rounded-xl flex items-center text-sm font-semibold text-white/85 hover:text-white hover:bg-white/10 transition-all duration-200 cursor-pointer ${
+              isCollapsedMode ? 'justify-center px-0' : 'gap-3 px-3'
+            }`}
+          >
+            <LogOut className="w-[18px] h-[18px] text-leaf-400 shrink-0" />
+            {!isCollapsedMode && <span className="truncate">{t('logout')}</span>}
+          </button>
+        )}
+      />
 
       {/* Main Content Shell */}
-      <div className="flex-1 min-w-0 flex flex-col">
-        {/* Minimal Dedicated Farmer Header (NO customer cart, wishlist, search, categories, support) */}
-        <header className="sticky top-0 z-30 bg-white border-b border-[#174D32]/15 px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
+      <div className="flex-1 min-w-0 flex flex-col transition-all duration-300">
+        {/* Minimal Dedicated Farmer Header with universal hamburger toggle & language switcher */}
+        <header className="sticky top-0 z-30 bg-white border-b border-forest-900/15 px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
-              onClick={() => setMobileNavOpen(true)}
-              aria-label="Open farmer navigation"
-              className="lg:hidden p-2 rounded-xl bg-[#DCEED8]/70 text-[#174D32] hover:bg-[#DCEED8] cursor-pointer"
+              onClick={handleHeaderToggle}
+              aria-label={sidebarMobileOpen ? t('closeMenu') : t('openMenu')}
+              title={sidebarCollapsed ? t('expandSidebar') : t('collapseSidebar')}
+              className="btn-press w-10 h-10 rounded-xl bg-mint-100/80 text-forest-900 hover:bg-mint-100 flex items-center justify-center cursor-pointer shrink-0 transition-all duration-200"
             >
-              <Menu className="w-5 h-5" />
+              {sidebarMobileOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             </button>
             <div className="min-w-0">
-              <h1 className="font-display text-lg sm:text-xl font-bold text-[#174D32] truncate leading-tight">
+              <h1 className="font-display text-lg sm:text-xl font-bold text-forest-900 truncate leading-tight">
                 {activeTitle}
               </h1>
               {farmLocationText && (
-                <p className="hidden sm:flex items-center gap-1 text-[11px] text-[#174D32]/65 truncate">
-                  <MapPin className="w-3 h-3 text-[#78A85A] shrink-0" />
+                <p className="hidden sm:flex items-center gap-1 text-[11px] text-forest-900/65 truncate">
+                  <MapPin className="w-3 h-3 text-leaf-500 shrink-0" />
                   <span>{farmDisplayName} · {farmLocationText}</span>
                 </p>
               )}
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setAppLanguage(currentLang === 'en' ? 'ta' : 'en')}
+              title="Switch Language / மொழி மாற்றுக"
+              aria-label="Toggle language"
+              className="btn-press inline-flex items-center gap-1 h-9 px-2.5 rounded-xl border border-forest-900/15 bg-earth-50 hover:bg-mint-100/60 text-xs font-semibold text-forest-900 cursor-pointer whitespace-nowrap"
+            >
+              <Globe className="w-3.5 h-3.5 text-leaf-600" />
+              <span>{currentLang === 'en' ? 'தமிழ்' : 'EN'}</span>
+            </button>
             {!isAdmin && (
               <span
                 className={`inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-xl border ${
@@ -696,7 +675,7 @@ export function FarmerDashboard({ initialTab, navigate }: FarmerDashboardProps) 
               className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#174D32]/20 bg-white hover:bg-[#F4E9D2]/60 text-xs font-semibold text-[#174D32] cursor-pointer transition-colors"
             >
               <LogOut className="w-3.5 h-3.5" />
-              Logout
+              {t('logout')}
             </button>
           </div>
         </header>

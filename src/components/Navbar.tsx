@@ -22,6 +22,7 @@ import { useTranslation } from 'react-i18next';
 import { INDIAN_STATES } from '../constants/indiaLocations';
 import { useAuth } from '../context/AuthContext';
 import { useMarketplace } from '../context/MarketplaceContext';
+import { useSidebar } from '../context/SidebarContext';
 import { useTheme } from '../context/ThemeContext';
 import { setAppLanguage } from '../i18n';
 import type { AppRoute } from '../types';
@@ -37,6 +38,8 @@ interface NavbarProps {
 export function Navbar({ route, navigate }: NavbarProps) {
   const { t, i18n } = useTranslation();
   const { theme, toggleTheme } = useTheme();
+  const { handleHeaderToggle, mobileOpen: sidebarMobileOpen, collapsed: sidebarCollapsed } =
+    useSidebar();
   const { firebaseUser, profile, role, isAdmin, logout } = useAuth();
   const {
     categories,
@@ -73,6 +76,15 @@ export function Navbar({ route, navigate }: NavbarProps) {
     }
     prevCartCount.current = cartCount;
   }, [cartCount]);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileMenuOpen]);
 
   const activeCategories = useMemo(
     () => categories.filter((c) => c.active).slice(0, 10),
@@ -153,14 +165,26 @@ export function Navbar({ route, navigate }: NavbarProps) {
       {/* Main Forest Green Header Row */}
       <div className="max-w-[1440px] mx-auto px-3 lg:px-6 h-16 flex items-center gap-2 sm:gap-3 lg:gap-4">
         <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-            className="lg:hidden w-9 h-9 rounded-lg hover:bg-forest-800 flex items-center justify-center text-white cursor-pointer"
-            aria-label="Toggle menu"
-          >
-            {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
-          </button>
+          {isDashboardPage && (route.page === 'admin' || route.page === 'customer') ? (
+            <button
+              type="button"
+              onClick={handleHeaderToggle}
+              aria-label={sidebarMobileOpen ? t('closeMenu') : t('openMenu')}
+              title={sidebarCollapsed ? t('expandSidebar') : t('collapseSidebar')}
+              className="btn-press w-10 h-10 rounded-xl bg-forest-800/80 hover:bg-forest-700 flex items-center justify-center text-white cursor-pointer border border-white/10 transition-all duration-200"
+            >
+              {sidebarMobileOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
+              className="lg:hidden w-10 h-10 rounded-xl hover:bg-forest-800 flex items-center justify-center text-white cursor-pointer transition-colors"
+              aria-label={mobileMenuOpen ? t('closeMenu') : t('openMenu')}
+            >
+              {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+            </button>
+          )}
 
           {route.page !== 'home' && (
             <button

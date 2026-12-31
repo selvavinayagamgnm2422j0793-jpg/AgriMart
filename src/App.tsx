@@ -10,6 +10,7 @@ import { Navbar } from './components/Navbar';
 import { ToastStack } from './components/ToastStack';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { MarketplaceProvider, useMarketplace } from './context/MarketplaceContext';
+import { SidebarProvider } from './context/SidebarContext';
 import { AdminDashboard } from './pages/AdminDashboard';
 import { CatalogPage } from './pages/CatalogPage';
 import { CheckoutPage } from './pages/CheckoutPage';
@@ -307,7 +308,9 @@ export default function App() {
       <ErrorBoundary>
         <AuthProvider>
           <MarketplaceProvider>
-            <AgriMartShell />
+            <SidebarProvider>
+              <AgriMartShell />
+            </SidebarProvider>
           </MarketplaceProvider>
         </AuthProvider>
       </ErrorBoundary>

@@ -22,6 +22,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ContactFarmerModal } from '../components/ContactFarmerModal';
+import { DashboardSidebar, type SidebarEntry } from '../components/DashboardSidebar';
 import { OrderTrackingTimeline } from '../components/OrderTrackingTimeline';
 import { SafeImage } from '../components/SafeImage';
 import { getDistrictsForState, INDIAN_STATES } from '../constants/indiaLocations';
@@ -592,17 +593,23 @@ export function CustomerDashboard({ initialTab = 'orders', navigate }: CustomerD
     }
   };
 
-  const navItems = [
+  const navItems: SidebarEntry[] = [
     { id: 'orders', label: t('myOrders'), Icon: Package, badge: orders.length },
     { id: 'wishlist', label: t('wishlist'), Icon: Heart, badge: savedProducts.length },
-    { id: 'messages', label: t('messages'), Icon: MessageCircle, badge: unreadMessageCount },
-    { id: 'addresses', label: 'Delivery Addresses', Icon: MapPin },
+    {
+      id: 'messages',
+      label: t('messages'),
+      Icon: MessageCircle,
+      badge: unreadMessageCount,
+      badgeAlert: unreadMessageCount > 0,
+    },
+    { id: 'addresses', label: t('deliveryAddresses'), Icon: MapPin },
     { id: 'support', label: t('support'), Icon: LifeBuoy },
-    { id: 'profile', label: 'My Profile', Icon: User },
+    { id: 'profile', label: t('myProfile'), Icon: User },
   ];
 
   return (
-    <main className="max-w-[1400px] mx-auto px-4 lg:px-6 py-8">
+    <main className="max-w-[1440px] mx-auto px-4 lg:px-6 py-6 sm:py-8 overflow-x-clip">
       <div className="mb-6">
         <h1 className="font-display text-2xl sm:text-3xl font-bold text-forest-900">
           {t('customerAccount')}
@@ -612,46 +619,18 @@ export function CustomerDashboard({ initialTab = 'orders', navigate }: CustomerD
         </p>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-[260px_1fr] gap-8 items-start">
-        <aside className="bg-forest-900 text-white rounded-2xl p-3 space-y-1 shadow-md lg:sticky lg:top-24">
-          <div className="px-3.5 py-2.5 mb-1 border-b border-white/10">
-            <p className="text-xs font-semibold text-mint-100">
-              {profile?.fullName || firebaseUser.email}
-            </p>
-          </div>
-          {navItems.map(({ id, label: lbl, Icon, badge }) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setTab(id)}
-              className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-all duration-150 cursor-pointer ${
-                tab === id
-                  ? 'bg-leaf-500 text-forest-950 font-semibold shadow-sm'
-                  : 'text-white/85 hover:bg-forest-800 hover:text-white'
-              }`}
-            >
-              <span className="flex items-center gap-2.5 min-w-0">
-                <Icon className="w-4 h-4 shrink-0" />
-                <span className="truncate">{lbl}</span>
-              </span>
-              {typeof badge === 'number' && badge > 0 && (
-                <span
-                  className={`px-1.5 py-0.5 rounded-md text-[10px] font-bold tabular-nums ${
-                    id === 'messages' && unreadMessageCount > 0
-                      ? 'bg-harvest-500 text-white'
-                      : tab === id
-                        ? 'bg-forest-950/15 text-forest-950'
-                        : 'bg-white/15 text-white'
-                  }`}
-                >
-                  {badge}
-                </span>
-              )}
-            </button>
-          ))}
-        </aside>
+      <div className="flex flex-col md:flex-row gap-6 lg:gap-7 items-start min-w-0">
+        <DashboardSidebar
+          ariaLabel={t('customerNavigation')}
+          title={profile?.fullName || t('customerAccount')}
+          subtitle={firebaseUser.email || undefined}
+          items={navItems}
+          activeId={tab}
+          onSelect={(nextId) => setTab(nextId)}
+          variant="embedded"
+        />
 
-        <section className="min-w-0 space-y-6">
+        <section className="flex-1 min-w-0 w-full space-y-6 transition-all duration-300">
           {/* ORDERS & LIVE TRACKING */}
           {tab === 'orders' && (
             <div className="space-y-4">
