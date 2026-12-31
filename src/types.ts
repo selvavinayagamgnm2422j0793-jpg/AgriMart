@@ -330,7 +330,10 @@ export interface DeliveryPartner {
   userId: string;
   fullName: string;
   phone: string;
+  email?: string;
   vehicleType: string;
+  vehicleNumber?: string;
+  licenseNumber?: string;
   state: string;
   district: string;
   verificationStatus: VerificationStatus;

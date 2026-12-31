@@ -28,7 +28,9 @@ service cloud.firestore {
     }
 
     function isVerified() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn() &&
+        ('email_verified' in request.auth.token) &&
+        request.auth.token.email_verified == true;
     }
 
     function isOwner(uid) {
@@ -443,11 +445,18 @@ service cloud.firestore {
 
     function isValidDeliveryPartner(d) {
       return d.keys().hasAll(['userId', 'fullName', 'phone', 'vehicleType', 'state', 'district', 'verificationStatus', 'createdAt', 'updatedAt']) &&
-        d.keys().hasOnly(['userId', 'fullName', 'phone', 'vehicleType', 'state', 'district', 'verificationStatus', 'isAvailable', 'fcmTokens', 'createdAt', 'updatedAt']) &&
+        d.keys().hasOnly([
+          'userId', 'fullName', 'phone', 'email', 'vehicleType',
+          'vehicleNumber', 'licenseNumber', 'state', 'district',
+          'verificationStatus', 'isAvailable', 'fcmTokens', 'createdAt', 'updatedAt'
+        ]) &&
         isValidId(d.userId) &&
         isValidStr(d.fullName, 1, 120) &&
         isValidStr(d.phone, 7, 20) &&
+        (!('email' in d) || (d.email is string && d.email.size() <= 160 && (d.email == '' || d.email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')))) &&
         isValidStr(d.vehicleType, 2, 40) &&
+        (!('vehicleNumber' in d) || (d.vehicleNumber is string && d.vehicleNumber.size() <= 32 && (d.vehicleNumber == '' || d.vehicleNumber.matches('^[A-Za-z0-9\\s\\-]{3,32}$')))) &&
+        (!('licenseNumber' in d) || (d.licenseNumber is string && d.licenseNumber.size() <= 40 && (d.licenseNumber == '' || d.licenseNumber.matches('^[A-Za-z0-9\\s\\-/]{4,40}$')))) &&
         isValidStr(d.state, 2, 80) &&
         isValidStr(d.district, 2, 80) &&
         d.verificationStatus in ['pending', 'approved', 'rejected', 'suspended'] &&
@@ -1175,10 +1184,16 @@ service cloud.firestore {
     match /deliveryPartners/{partnerId} {
       allow get: if isValidId(partnerId) && (isOwner(partnerId) || isAdmin());
       allow list: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
-      allow create: if isValidId(partnerId) && isVerified() && isValidDeliveryPartner(incoming()) &&
+      allow create: if isValidId(partnerId) && isVerified() &&
         partnerId == request.auth.uid &&
+        (!exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active') &&
+        isValidDeliveryPartner(incoming()) &&
         incoming().userId == request.auth.uid &&
         incoming().verificationStatus == 'pending' &&
+        (!('email' in incoming()) || incoming().email == '' ||
+          (('email' in request.auth.token) && request.auth.token.email is string &&
+            incoming().email.lower() == request.auth.token.email.lower())) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isValidId(partnerId) && (
@@ -1198,16 +1213,24 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['isAvailable', 'fcmTokens', 'updatedAt'])
         ) ||
         (
-          isValidDeliveryPartner(incoming()) && (
-            isAdmin() ||
-            (
-              isOwner(partnerId) && isVerified() &&
-              incoming().userId == existing().userId &&
-              incoming().verificationStatus == existing().verificationStatus &&
-              incoming().updatedAt == request.time &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'vehicleType', 'state', 'district', 'isAvailable', 'fcmTokens', 'updatedAt'])
-            )
-          )
+          isAdmin() && isValidDeliveryPartner(incoming())
+        ) ||
+        (
+          isOwner(partnerId) && isVerified() &&
+          (!exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
+            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active') &&
+          isValidDeliveryPartner(incoming()) &&
+          (!('userId' in existing()) || incoming().userId == existing().userId) &&
+          incoming().verificationStatus == existing().verificationStatus &&
+          (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+          (!('email' in incoming()) || incoming().email == '' ||
+            (('email' in request.auth.token) && request.auth.token.email is string &&
+              incoming().email.lower() == request.auth.token.email.lower())) &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'fullName', 'phone', 'email', 'vehicleType', 'vehicleNumber',
+            'licenseNumber', 'state', 'district', 'isAvailable', 'fcmTokens', 'updatedAt'
+          ])
         )
       );
       allow delete: if isValidId(partnerId) && isAdmin();
