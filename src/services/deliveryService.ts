@@ -793,21 +793,56 @@ export async function confirmDeliveryReceived(
   const reqRef = doc(db, 'deliveryRequests', request.id);
   const assignRef = doc(db, 'deliveryAssignments', request.id);
   const eventId = getDeliveredConfirmationEventId(request.id);
+  if (eventId.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(eventId)) {
+    throw new Error('Invalid delivery tracking event identifier.');
+  }
   const eventRef = doc(db, 'trackingEvents', eventId);
 
+  let diagnosticSnapshot: Record<string, unknown> = {
+    stage: 'pre_transaction',
+    requestId: request.id,
+    eventId,
+    eventIdLength: eventId.length,
+    uidMatches: currentUser.uid === customerId,
+    emailVerifiedProp: currentUser.emailVerified,
+  };
+
   try {
+    const tokenResult = await currentUser.getIdTokenResult();
+    diagnosticSnapshot = {
+      ...diagnosticSnapshot,
+      emailVerifiedClaim: Boolean(tokenResult.claims.email_verified),
+    };
+
     await runTransaction(db, async (tx) => {
-      const [confSnap, reqSnap, assignSnap, eventSnap] = await Promise.all([
+      // Do NOT tx.get(eventRef): trackingEvents/{eventId} does not exist yet
+      // (resource == null), so trackingEvents.allow get denies non-admin reads
+      // with permission-denied. Immutability (allow update: false) plus
+      // conf.status == 'awaiting_customer' atomically prevents duplicates.
+      const [confSnap, reqSnap, assignSnap] = await Promise.all([
         tx.get(confRef),
         tx.get(reqRef),
         tx.get(assignRef),
-        tx.get(eventRef),
       ]);
+
+      diagnosticSnapshot = {
+        ...diagnosticSnapshot,
+        stage: 'validate_reads',
+        confExists: confSnap.exists(),
+        reqExists: reqSnap.exists(),
+        assignExists: assignSnap.exists(),
+      };
 
       if (!confSnap.exists()) {
         throw new Error('The delivery partner has not requested delivery confirmation yet.');
       }
       const conf = confSnap.data() as DeliveryConfirmation;
+      diagnosticSnapshot = {
+        ...diagnosticSnapshot,
+        confStatus: conf.status,
+        confCustomerMatches: conf.customerId === customerId,
+        confRequestMatches: conf.requestId === request.id,
+      };
       if (conf.status === 'confirmed') {
         throw new Error('Delivery receipt has already been confirmed.');
       }
@@ -822,6 +857,15 @@ export async function confirmDeliveryReceived(
         throw new Error('Delivery request record could not be found.');
       }
       const liveReq = reqSnap.data() as DeliveryRequest;
+      diagnosticSnapshot = {
+        ...diagnosticSnapshot,
+        reqStatus: liveReq.status,
+        reqCustomerMatches: liveReq.customerId === customerId,
+        reqPartnerMatchesConf: liveReq.assignedPartnerId === conf.partnerId,
+        reqOrderMatchesConf: liveReq.orderId === conf.orderId,
+        hasSellerOrderId: Boolean(liveReq.sellerOrderId),
+        hasSellerId: Boolean(liveReq.sellerId),
+      };
       if (liveReq.customerId !== customerId) {
         throw new Error('Only the customer who placed this order can confirm receipt.');
       }
@@ -834,11 +878,20 @@ export async function confirmDeliveryReceived(
       if (liveReq.orderId !== conf.orderId) {
         throw new Error('Order mismatch on delivery confirmation. Please refresh and try again.');
       }
+      if (!liveReq.sellerOrderId || !liveReq.sellerId) {
+        throw new Error('Delivery request is missing order references. Please contact support.');
+      }
 
       if (!assignSnap.exists()) {
         throw new Error('Delivery assignment record could not be found.');
       }
       const liveAssign = assignSnap.data() as DeliveryAssignment;
+      diagnosticSnapshot = {
+        ...diagnosticSnapshot,
+        assignStatus: liveAssign.status,
+        assignCustomerMatches: liveAssign.customerId === customerId,
+        assignPartnerMatchesConf: liveAssign.partnerId === conf.partnerId,
+      };
       if (
         liveAssign.customerId !== customerId ||
         liveAssign.partnerId !== conf.partnerId ||
@@ -847,26 +900,31 @@ export async function confirmDeliveryReceived(
         throw new Error('Delivery assignment is not ready for customer confirmation.');
       }
 
-      if (eventSnap.exists()) {
-        throw new Error('Delivery receipt has already been recorded.');
-      }
+      diagnosticSnapshot = {
+        ...diagnosticSnapshot,
+        stage: 'commit_four_writes',
+      };
 
+      // 1. deliveryConfirmations/{requestId} -> confirmed
       tx.update(confRef, {
         status: 'confirmed',
         confirmedAt: serverTimestamp(),
       });
 
+      // 2. deliveryRequests/{requestId} -> delivered
       tx.update(reqRef, {
         status: 'delivered',
         updatedAt: serverTimestamp(),
       });
 
+      // 3. deliveryAssignments/{requestId} -> delivered + completedAt
       tx.update(assignRef, {
         status: 'delivered',
         completedAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
 
+      // 4. trackingEvents/trk_${requestId}_delivered -> immutable delivered event
       tx.set(eventRef, {
         orderId: liveReq.orderId,
         sellerOrderId: liveReq.sellerOrderId,
@@ -882,10 +940,21 @@ export async function confirmDeliveryReceived(
       });
     });
   } catch (err) {
-    if (err instanceof Error && !err.message.toLowerCase().includes('permission')) {
-      throw err;
+    const errCode =
+      err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+        ? (err as { code: string }).code
+        : '';
+    const isPermissionError =
+      errCode === 'permission-denied' ||
+      (err instanceof Error && err.message.toLowerCase().includes('permission'));
+    if (isPermissionError) {
+      console.error(
+        '[deliveryConfirmation/permission-denied diagnostic]',
+        JSON.stringify(diagnosticSnapshot)
+      );
+      handleFirestoreError(err, OperationType.UPDATE, `deliveryConfirmations/${request.id}`);
     }
-    handleFirestoreError(err, OperationType.UPDATE, `deliveryConfirmations/${request.id}`);
+    throw err;
   }
 }
 
