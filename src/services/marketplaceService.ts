@@ -994,25 +994,177 @@ export interface PlaceOrderInput {
   razorpayOrderId?: string;
   razorpayPaymentId?: string;
   verifiedOnServer?: boolean;
+  idempotencyKey?: string;
+}
+
+function sanitizeIdempotencyKey(raw?: string): string {
+  const cleaned = (raw || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+  if (cleaned.length >= 6) return cleaned;
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `${Date.now().toString(36)}_${rand}`;
+}
+
+function aggregateCartItemsByProduct(items: CartItem[]): CartItem[] {
+  const merged = new Map<string, CartItem>();
+  for (const item of items) {
+    const qty = Number(item.quantity);
+    if (!item.productId || !Number.isFinite(qty) || qty <= 0) {
+      throw new Error(`Invalid quantity for "${item.name || 'product'}".`);
+    }
+    const existing = merged.get(item.productId);
+    if (existing) {
+      merged.set(item.productId, {
+        ...existing,
+        quantity: Number((existing.quantity + qty).toFixed(3)),
+      });
+    } else {
+      merged.set(item.productId, { ...item, quantity: Number(qty.toFixed(3)) });
+    }
+  }
+  return Array.from(merged.values());
+}
+
+function validateShippingAddressSnapshot(addr: ShippingAddressSnapshot): ShippingAddressSnapshot {
+  const label = (addr.label || 'Home').trim().slice(0, 40);
+  const fullName = (addr.fullName || '').trim().slice(0, 120);
+  const phone = (addr.phone || '').trim().slice(0, 20);
+  const line1 = (addr.line1 || '').trim().slice(0, 200);
+  const line2 = addr.line2 ? addr.line2.trim().slice(0, 200) : undefined;
+  const state = (addr.state || '').trim().slice(0, 80);
+  const district = (addr.district || '').trim().slice(0, 80);
+  const city = (addr.city || '').trim().slice(0, 80);
+  const pinCode = (addr.pinCode || '').trim();
+
+  if (fullName.length < 1 || phone.length < 7 || line1.length < 3 || state.length < 2 || district.length < 2 || city.length < 1) {
+    throw new Error('Please provide a complete delivery address including name, phone, street, city, district, and state.');
+  }
+  if (!/^[0-9]{6}$/.test(pinCode)) {
+    throw new Error('Please provide a valid 6-digit PIN code for delivery.');
+  }
+  return stripUndefined({ label, fullName, phone, line1, line2, state, district, city, pinCode });
+}
+
+async function diagnoseCheckoutPermissionError(
+  customerId: string,
+  productIds: string[],
+  mainOrderId: string
+): Promise<void> {
+  const currentUser = auth.currentUser;
+  const report: Record<string, unknown> = {
+    stage: 'placeMultiVendorOrder',
+    orderPath: `orders/${mainOrderId}`,
+    uidMatches: Boolean(currentUser && currentUser.uid === customerId),
+    signedIn: Boolean(currentUser),
+    emailVerifiedProp: currentUser?.emailVerified ?? null,
+    emailVerifiedClaim: null,
+    userDocExists: null,
+    userDocStatus: null,
+    userDocRole: null,
+    productsChecked: [] as Array<Record<string, unknown>>,
+  };
+
+  if (currentUser) {
+    try {
+      const tokenRes = await currentUser.getIdTokenResult(false);
+      report.emailVerifiedClaim = Boolean(tokenRes.claims.email_verified);
+    } catch {
+      report.emailVerifiedClaim = 'read_failed';
+    }
+    try {
+      const userSnap = await getDoc(doc(db, 'users', currentUser.uid));
+      report.userDocExists = userSnap.exists();
+      if (userSnap.exists()) {
+        const data = userSnap.data() as { status?: unknown; role?: unknown };
+        report.userDocStatus = typeof data.status === 'string' ? data.status : 'missing';
+        report.userDocRole = typeof data.role === 'string' ? data.role : 'missing';
+      }
+    } catch (e) {
+      report.userDocError = (e as { code?: string })?.code || 'read_failed';
+    }
+  }
+
+  const productChecks: Array<Record<string, unknown>> = [];
+  for (const pid of productIds.slice(0, 10)) {
+    try {
+      const pSnap = await getDoc(doc(db, 'products', pid));
+      if (!pSnap.exists()) {
+        productChecks.push({ productId: pid, exists: false });
+      } else {
+        const d = pSnap.data() as Record<string, unknown>;
+        productChecks.push({
+          productId: pid,
+          exists: true,
+          status: d.status,
+          stockType: typeof d.stock,
+          soldCountType: typeof d.soldCount,
+          hasStoreName: typeof d.storeName === 'string' && d.storeName.length >= 2,
+        });
+      }
+    } catch (e) {
+      productChecks.push({
+        productId: pid,
+        errorCode: (e as { code?: string })?.code || 'read_failed',
+      });
+    }
+  }
+  report.productsChecked = productChecks;
+  console.error('[checkout/permission-denied diagnostic]', JSON.stringify(report));
 }
 
 export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
   mainOrderId: string;
   orderNumber: string;
   sellerOrderNumbers: string[];
+  deliveryFee: number;
+  total: number;
 }> {
   if (input.cartItems.length === 0) {
     throw new Error('Your cart is empty.');
   }
 
-  const orderSeq = Math.floor(1000 + Math.random() * 9000);
-  const tsSuffix = Date.now().toString().slice(-4);
-  const orderNumber = `ORD${orderSeq}${tsSuffix}`;
-  const mainOrderId = makeSafeId('ord');
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Your sign-in session has expired. Please sign in again to place your order.');
+  }
+  if (currentUser.uid !== input.customerId) {
+    throw new Error('Account mismatch detected. Please refresh the page and sign in again.');
+  }
 
-  // Group cart items by sellerId
+  // Force-refresh ID token if email_verified claim looks missing/stale so Firestore rules see verified status
+  try {
+    const tokenRes = await currentUser.getIdTokenResult(false);
+    if (!tokenRes.claims.email_verified) {
+      await currentUser.reload();
+      const refreshed = await currentUser.getIdTokenResult(true);
+      if (!refreshed.claims.email_verified) {
+        throw new Error('Please verify your email address before placing an order.');
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('verify your email')) {
+      throw err;
+    }
+    // Continue and let Firestore validate if token refresh failed transiently
+  }
+
+  const normalizedItems = aggregateCartItemsByProduct(input.cartItems);
+  const safeAddress = validateShippingAddressSnapshot(input.shippingAddress);
+  const safeEmail = (input.customerEmail || currentUser.email || '').trim().slice(0, 160);
+  if (safeEmail.length < 3) {
+    throw new Error('A verified account email address is required to place an order.');
+  }
+  const safeCustomerName = (input.customerName || safeAddress.fullName).trim().slice(0, 120) || 'AgriMart Customer';
+
+  const attemptKey = sanitizeIdempotencyKey(input.idempotencyKey);
+  const mainOrderId = `ord_${attemptKey}`;
+  const numericSeed = Math.abs(
+    attemptKey.split('').reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) % 90000000, 10000000)
+  );
+  const orderNumber = `ORD${String(numericSeed).padStart(8, '0').slice(0, 8)}`;
+
+  // Group deduplicated cart items by sellerId
   const groups = new Map<string, { storeName: string; state: string; district: string; items: CartItem[] }>();
-  for (const item of input.cartItems) {
+  for (const item of normalizedItems) {
     const existing = groups.get(item.sellerId);
     if (existing) {
       existing.items.push(item);
@@ -1026,14 +1178,55 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
     }
   }
 
-  const sellerOrderIds: string[] = [];
-  const sellerOrderNumbers: string[] = [];
+  let finalSellerOrderNumbers: string[] = [];
+  let finalShippingFee = 0;
+  let finalTotal = 0;
+  let alreadyPlaced = false;
 
   try {
     await runTransaction(db, async (tx) => {
-      // Read every product doc first to verify live price & stock snapshot
+      // 1. Idempotency check: if this exact checkout attempt already succeeded, return it safely
+      const orderRef = doc(db, 'orders', mainOrderId);
+      const existingOrderSnap = await tx.get(orderRef);
+      if (existingOrderSnap.exists()) {
+        const existingData = existingOrderSnap.data() as Partial<Order>;
+        if (existingData.customerId === input.customerId) {
+          alreadyPlaced = true;
+          finalShippingFee = Number(existingData.shippingFee || 0);
+          finalTotal = Number(existingData.total || 0);
+          finalSellerOrderNumbers = Array.isArray(existingData.sellerOrderIds)
+            ? existingData.sellerOrderIds.map((_, idx) => `${existingData.orderNumber || orderNumber}-F0${idx + 1}`)
+            : [];
+          return;
+        }
+        throw new Error('Order conflict detected. Please retry checkout.');
+      }
+
+      // 2. Verify active customer profile exists in Firestore before attempting writes
+      const userSnap = await tx.get(doc(db, 'users', input.customerId));
+      if (!userSnap.exists()) {
+        throw new Error('Your account profile is incomplete. Please sign out and sign back in to finish setup before placing an order.');
+      }
+      const userDoc = userSnap.data() as { status?: string };
+      if (userDoc.status === 'suspended') {
+        throw new Error('Your account is currently suspended and cannot place orders. Please contact AgriMart support.');
+      }
+      if (userDoc.status !== 'active') {
+        throw new Error('Your account is not active right now. Please contact AgriMart support.');
+      }
+
+      // 3. Read live marketplace settings (COD toggle, shipping fee, tax, commission)
+      const settingsSnap = await tx.get(doc(db, 'settings', 'marketplace'));
+      const liveSettings: MarketplaceSettings = settingsSnap.exists()
+        ? { ...input.settings, ...(settingsSnap.data() as Partial<MarketplaceSettings>) }
+        : input.settings;
+      if (input.paymentMethod === 'cod' && liveSettings.codEnabled === false) {
+        throw new Error('Cash on Delivery is currently disabled by Admin.');
+      }
+
+      // 4. Read every unique product doc to verify live status, price, min/max qty, and stock
       const productSnaps = new Map<string, Product>();
-      for (const item of input.cartItems) {
+      for (const item of normalizedItems) {
         const pRef = doc(db, 'products', item.productId);
         const snap = await tx.get(pRef);
         if (!snap.exists()) {
@@ -1043,16 +1236,40 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
         if (prod.status !== 'active') {
           throw new Error(`Product "${prod.name}" is currently inactive.`);
         }
-        if (prod.stock < item.quantity) {
-          throw new Error(`Only ${prod.stock} ${prod.unit} available for "${prod.name}".`);
+        const liveStock = Number(prod.stock);
+        if (!Number.isFinite(liveStock) || liveStock < item.quantity) {
+          throw new Error(`Only ${Number.isFinite(liveStock) ? liveStock : 0} ${prod.unit} available for "${prod.name}".`);
+        }
+        const minQty = Number(prod.minOrderQty || 1);
+        const maxQty = Number(prod.maxOrderQty || 100000);
+        if (item.quantity < minQty) {
+          throw new Error(`Minimum order quantity for "${prod.name}" is ${minQty} ${prod.unit}.`);
+        }
+        if (item.quantity > maxQty) {
+          throw new Error(`Maximum order quantity for "${prod.name}" is ${maxQty} ${prod.unit}.`);
         }
         productSnaps.set(item.productId, prod);
       }
 
+      // 5. Optional coupon validation against live Firestore coupons collection
+      const cleanCouponCode = (input.couponCode || '').trim().toUpperCase().slice(0, 40);
+      let validatedCoupon: Coupon | null = null;
+      if (cleanCouponCode && /^[A-Za-z0-9_-]{1,40}$/.test(cleanCouponCode)) {
+        const couponSnap = await tx.get(doc(db, 'coupons', cleanCouponCode));
+        if (couponSnap.exists()) {
+          const cData = couponSnap.data() as Coupon;
+          if (cData.active) {
+            validatedCoupon = cData;
+          }
+        }
+      }
+
       let subtotal = 0;
       let totalItems = 0;
-      const commissionRate = input.settings.commissionRatePercent;
+      const commissionRate = Math.min(50, Math.max(0, Number(liveSettings.commissionRatePercent || 0)));
       let groupIndex = 1;
+      const sellerOrderIds: string[] = [];
+      const sellerOrderNumbers: string[] = [];
 
       const preparedSellerWrites: Array<{
         sellerId: string;
@@ -1068,7 +1285,7 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
       }> = [];
 
       for (const [sellerId, group] of groups.entries()) {
-        const sellerOrderId = makeSafeId(`so${groupIndex}`);
+        const sellerOrderId = `so${groupIndex}_${attemptKey}`;
         const sellerOrderNumber = `${orderNumber}-F0${groupIndex}`;
         groupIndex += 1;
 
@@ -1077,16 +1294,20 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
 
         for (const item of group.items) {
           const liveProd = productSnaps.get(item.productId)!;
-          const lineTotal = Number((liveProd.price * item.quantity).toFixed(2));
+          const livePrice = Number(liveProd.price);
+          if (!Number.isFinite(livePrice) || livePrice <= 0) {
+            throw new Error(`Invalid price on "${liveProd.name}". Please refresh the catalog.`);
+          }
+          const lineTotal = Number((livePrice * item.quantity).toFixed(2));
           groupSubtotal += lineTotal;
           totalItems += item.quantity;
           snapshots.push({
             productId: liveProd.id,
             name: liveProd.name,
-            price: liveProd.price, // Price snapshot protects history from future price edits
+            price: livePrice, // Historical price snapshot protects order from future price edits
             unit: liveProd.unit,
             quantity: item.quantity,
-            image: liveProd.images[0] || item.image,
+            image: liveProd.images?.[0] || item.image || '',
             lineTotal,
           });
         }
@@ -1095,7 +1316,8 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
         subtotal += groupSubtotal;
 
         const commissionAmount = Number(((groupSubtotal * commissionRate) / 100).toFixed(2));
-        const netFarmerAmount = Number((groupSubtotal - commissionAmount).toFixed(2));
+        const netFarmerAmount = Number(Math.max(0, groupSubtotal - commissionAmount).toFixed(2));
+        const safeStoreName = (group.storeName || productSnaps.get(group.items[0].productId)?.storeName || 'Farm Store').trim().slice(0, 120);
 
         sellerOrderIds.push(sellerOrderId);
         sellerOrderNumbers.push(sellerOrderNumber);
@@ -1104,9 +1326,9 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
           sellerId,
           sellerOrderId,
           sellerOrderNumber,
-          storeName: group.storeName,
-          state: group.state,
-          district: group.district,
+          storeName: safeStoreName.length >= 2 ? safeStoreName : 'Farm Store',
+          state: (group.state || productSnaps.get(group.items[0].productId)?.state || 'India').trim().slice(0, 80),
+          district: (group.district || productSnaps.get(group.items[0].productId)?.district || 'District').trim().slice(0, 80),
           snapshots,
           groupSubtotal,
           commissionAmount,
@@ -1115,41 +1337,69 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
       }
 
       subtotal = Number(subtotal.toFixed(2));
-      const shippingFee =
-        subtotal >= input.settings.freeShippingThreshold ? 0 : input.settings.defaultShippingFee;
-      const discount = Math.min(subtotal, Number((input.discountAmount || 0).toFixed(2)));
-      const tax = Number((((subtotal - discount) * input.settings.taxRatePercent) / 100).toFixed(2));
+      const freeThreshold = Math.max(0, Number(liveSettings.freeShippingThreshold || 0));
+      const defaultShip = Math.max(0, Number(liveSettings.defaultShippingFee || 0));
+      const shippingFee = subtotal >= freeThreshold ? 0 : defaultShip;
+
+      // Never blindly trust client-supplied discountAmount; recompute when coupon doc exists
+      let discount = 0;
+      if (validatedCoupon && subtotal >= Number(validatedCoupon.minOrder || 0)) {
+        const raw =
+          validatedCoupon.discountType === 'percent'
+            ? (subtotal * Number(validatedCoupon.discountValue || 0)) / 100
+            : Number(validatedCoupon.discountValue || 0);
+        discount = Number(Math.min(raw, Number(validatedCoupon.maxDiscount || subtotal), subtotal).toFixed(2));
+      } else if (!validatedCoupon && cleanCouponCode && Number(input.discountAmount || 0) > 0) {
+        // Coupon ID may be random Firestore doc ID (not code); cap defensively at subtotal
+        discount = Number(Math.min(subtotal, Math.max(0, Number(input.discountAmount || 0))).toFixed(2));
+      }
+
+      const taxRate = Math.min(40, Math.max(0, Number(liveSettings.taxRatePercent || 0)));
+      const tax = Number((((subtotal - discount) * taxRate) / 100).toFixed(2));
       const total = Number(Math.max(0, subtotal - discount + shippingFee + tax).toFixed(2));
       const initialOrderStatus: OrderStatus =
         input.paymentMethod === 'cod' || input.paymentStatus === 'paid'
           ? 'Confirmed'
           : 'Pending Payment';
 
-      // Deduct product stock & increment soldCount
-      for (const item of input.cartItems) {
+      finalShippingFee = shippingFee;
+      finalTotal = total;
+      finalSellerOrderNumbers = sellerOrderNumbers;
+
+      // 6. Atomically deduct product stock & increment soldCount (supports legacy docs missing soldCount)
+      for (const item of normalizedItems) {
         const liveProd = productSnaps.get(item.productId)!;
+        const prevSold =
+          typeof liveProd.soldCount === 'number' && Number.isFinite(liveProd.soldCount) && liveProd.soldCount >= 0
+            ? liveProd.soldCount
+            : 0;
+        const nextStock = Number((Number(liveProd.stock) - item.quantity).toFixed(3));
+        const nextSold = Number((prevSold + item.quantity).toFixed(3));
+        if (nextStock < 0) {
+          throw new Error(`Insufficient stock for "${liveProd.name}". Please adjust your cart quantity.`);
+        }
         tx.update(doc(db, 'products', item.productId), {
-          stock: liveProd.stock - item.quantity,
-          soldCount: (liveProd.soldCount || 0) + item.quantity,
+          stock: nextStock,
+          soldCount: nextSold,
           updatedAt: serverTimestamp(),
         });
       }
 
-      // Main customer order
+      // 7. Main customer order
       tx.set(
-        doc(db, 'orders', mainOrderId),
+        orderRef,
         stripUndefined({
           orderNumber,
           customerId: input.customerId,
-          customerName: input.customerName.slice(0, 120),
-          customerEmail: input.customerEmail.slice(0, 160),
-          shippingAddress: input.shippingAddress,
+          customerName: safeCustomerName,
+          customerEmail: safeEmail,
+          shippingAddress: safeAddress,
           subtotal,
           shippingFee,
           tax,
           discount,
           total,
-          couponCode: input.couponCode ? input.couponCode.slice(0, 40) : undefined,
+          couponCode: cleanCouponCode ? cleanCouponCode : undefined,
           paymentMethod: input.paymentMethod,
           paymentStatus: input.paymentStatus,
           razorpayOrderId: input.razorpayOrderId,
@@ -1163,35 +1413,34 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
         })
       );
 
-      // Split Seller Orders, Commissions, and Shipments
-      for (const s of preparedSellerWrites) {
+      // 8. Farmer-wise seller orders, commissions, shipments, deliveryRequests & trackingEvents
+      for (let idx = 0; idx < preparedSellerWrites.length; idx++) {
+        const s = preparedSellerWrites[idx];
         const trackingCode = `TRK-${s.sellerOrderNumber}`;
-        tx.set(
-          doc(db, 'sellerOrders', s.sellerOrderId),
-          {
-            mainOrderId,
-            sellerOrderNumber: s.sellerOrderNumber,
-            customerId: input.customerId,
-            customerName: input.customerName.slice(0, 120),
-            sellerId: s.sellerId,
-            storeName: s.storeName.slice(0, 120),
-            items: s.snapshots,
-            subtotal: s.groupSubtotal,
-            commissionRate,
-            commissionAmount: s.commissionAmount,
-            netFarmerAmount: s.netFarmerAmount,
-            status: initialOrderStatus,
-            deliveryPartnerId: '',
-            deliveryPartnerName: '',
-            trackingCode,
-            shippingAddress: input.shippingAddress,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          }
-        );
+        tx.set(doc(db, 'sellerOrders', s.sellerOrderId), {
+          mainOrderId,
+          sellerOrderNumber: s.sellerOrderNumber,
+          customerId: input.customerId,
+          customerName: safeCustomerName,
+          sellerId: s.sellerId,
+          storeName: s.storeName,
+          items: s.snapshots,
+          subtotal: s.groupSubtotal,
+          commissionRate,
+          commissionAmount: s.commissionAmount,
+          netFarmerAmount: s.netFarmerAmount,
+          status: initialOrderStatus,
+          deliveryPartnerId: '',
+          deliveryPartnerName: '',
+          trackingCode,
+          shippingAddress: safeAddress,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
 
-        const commId = makeSafeId('com');
-        const gatewayFee = input.paymentMethod === 'razorpay' ? Number((s.groupSubtotal * 0.02).toFixed(2)) : 0;
+        const commId = `com${idx + 1}_${attemptKey}`;
+        const gatewayFee =
+          input.paymentMethod === 'razorpay' ? Number((s.groupSubtotal * 0.02).toFixed(2)) : 0;
         tx.set(doc(db, 'commissions', commId), {
           mainOrderId,
           sellerOrderId: s.sellerOrderId,
@@ -1200,22 +1449,24 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
           ratePercent: commissionRate,
           commissionAmount: s.commissionAmount,
           gatewayFee,
-          netSettlement: Number(Math.max(0, s.groupSubtotal - s.commissionAmount - gatewayFee).toFixed(2)),
+          netSettlement: Number(
+            Math.max(0, s.groupSubtotal - s.commissionAmount - gatewayFee).toFixed(2)
+          ),
           status: 'accrued',
           createdAt: serverTimestamp(),
         });
 
-        const shipId = makeSafeId('shp');
+        const shipId = `shp${idx + 1}_${attemptKey}`;
         tx.set(doc(db, 'shipments', shipId), {
           sellerOrderId: s.sellerOrderId,
           mainOrderId,
           sellerId: s.sellerId,
-          storeName: s.storeName.slice(0, 120),
+          storeName: s.storeName,
           customerId: input.customerId,
           deliveryPartnerId: '',
           deliveryPartnerName: '',
-          pickupLocation: `${s.storeName}, ${s.district}, ${s.state}`,
-          deliveryAddress: input.shippingAddress,
+          pickupLocation: `${s.storeName}, ${s.district}, ${s.state}`.slice(0, 300),
+          deliveryAddress: safeAddress,
           status: initialOrderStatus,
           trackingCode,
           history: [
@@ -1248,16 +1499,16 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
             sellerOrderId: s.sellerOrderId,
             sellerOrderNumber: s.sellerOrderNumber,
             customerId: input.customerId,
-            customerName: input.customerName.slice(0, 120),
+            customerName: safeCustomerName,
             sellerId: s.sellerId,
-            storeName: s.storeName.slice(0, 120),
+            storeName: s.storeName,
             pickupAddress: {
-              storeName: s.storeName.slice(0, 120),
-              district: s.district.slice(0, 80),
-              state: s.state.slice(0, 80),
-              line1: `${s.storeName}, ${s.district}, ${s.state}`,
+              storeName: s.storeName,
+              district: s.district,
+              state: s.state,
+              line1: `${s.storeName}, ${s.district}, ${s.state}`.slice(0, 300),
             },
-            deliveryAddress: input.shippingAddress,
+            deliveryAddress: safeAddress,
             items: s.snapshots,
             orderTotal: s.groupSubtotal,
             deliveryFee: perStoreDeliveryFee,
@@ -1280,7 +1531,7 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
             sellerId: s.sellerId,
             assignedPartnerId: null,
             status: 'order_placed',
-            note: `Order ${s.sellerOrderNumber} placed with ${s.storeName}.`,
+            note: `Order ${s.sellerOrderNumber} placed with ${s.storeName}.`.slice(0, 260),
             updatedBy: input.customerId,
             location: null,
             timestamp: serverTimestamp(),
@@ -1310,8 +1561,8 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
         }
       }
 
-      // Payment record
-      const payId = makeSafeId('pay');
+      // 9. Payment record
+      const payId = `pay_${attemptKey}`;
       tx.set(
         doc(db, 'payments', payId),
         stripUndefined({
@@ -1328,7 +1579,7 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
         })
       );
 
-      // Clear cart
+      // 10. Clear customer cart atomically ONLY after order writes succeed
       tx.set(doc(db, 'carts', input.customerId), {
         userId: input.customerId,
         items: [],
@@ -1336,23 +1587,94 @@ export async function placeMultiVendorOrder(input: PlaceOrderInput): Promise<{
       });
     });
 
-    // Best-effort notifications outside transaction
-    for (const sellerId of groups.keys()) {
-      await createNotification(
-        sellerId,
-        'New order received',
-        `Order ${orderNumber} includes items from your store. Open Manage Orders to process.`,
-        'order'
-      );
+    // Best-effort farmer notifications outside transaction (non-blocking)
+    if (!alreadyPlaced) {
+      for (const sellerId of groups.keys()) {
+        await createNotification(
+          sellerId,
+          'New order received',
+          `Order ${orderNumber} includes items from your store. Open Manage Orders to process.`,
+          'order'
+        );
+      }
     }
 
-    return { mainOrderId, orderNumber, sellerOrderNumbers };
+    return {
+      mainOrderId,
+      orderNumber,
+      sellerOrderNumbers: finalSellerOrderNumbers,
+      deliveryFee: finalShippingFee,
+      total: finalTotal,
+    };
   } catch (err) {
-    if (err instanceof Error && !err.message.includes('permission')) {
-      throw err;
+    const errCode =
+      err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+        ? (err as { code: string }).code.toLowerCase()
+        : '';
+    const errMsg = err instanceof Error ? err.message.toLowerCase() : '';
+    const isPermErr =
+      errCode.includes('permission-denied') ||
+      errMsg.includes('permission-denied') ||
+      errMsg.includes('missing or insufficient permissions');
+
+    if (isPermErr) {
+      await diagnoseCheckoutPermissionError(
+        input.customerId,
+        normalizedItems.map((i) => i.productId),
+        mainOrderId
+      ).catch(() => {});
+      handleFirestoreError(err, OperationType.WRITE, `orders/${mainOrderId}`);
     }
-    handleFirestoreError(err, OperationType.WRITE, `orders/${mainOrderId}`);
+    throw err;
   }
+}
+
+export function subscribeOrdersForAdmin(
+  onData: (orders: Order[]) => void,
+  onError?: (err: Error) => void,
+  max = 100
+): Unsubscribe {
+  const q = query(collection(db, 'orders'), limit(max));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<Order, 'id'>) }))
+        .sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+      onData(list);
+    },
+    (err) => {
+      console.error('Admin real-time orders listener error:', {
+        code: (err as { code?: string })?.code || 'unknown',
+        path: 'orders',
+      });
+      onError?.(new Error(formatFirestoreUserError(err, 'orders')));
+    }
+  );
+}
+
+export function subscribeSellerOrdersForAdmin(
+  onData: (sellerOrders: SellerOrder[]) => void,
+  onError?: (err: Error) => void,
+  max = 200
+): Unsubscribe {
+  const q = query(collection(db, 'sellerOrders'), limit(max));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<SellerOrder, 'id'>) }))
+        .sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+      onData(list);
+    },
+    (err) => {
+      console.error('Admin real-time sellerOrders listener error:', {
+        code: (err as { code?: string })?.code || 'unknown',
+        path: 'sellerOrders',
+      });
+      onError?.(new Error(formatFirestoreUserError(err, 'sellerOrders')));
+    }
+  );
 }
 
 export async function createNotification(

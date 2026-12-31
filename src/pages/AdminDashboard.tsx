@@ -60,6 +60,8 @@ import {
   subscribeCategories,
   subscribeDeliveryPartnersForAdmin,
   subscribeFarmerProfilesForAdmin,
+  subscribeOrdersForAdmin,
+  subscribeSellerOrdersForAdmin,
   subscribeUsersForAdmin,
   updateProduct,
 } from '../services/marketplaceService';
@@ -302,12 +304,30 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
         );
       }
     );
+    const unsubOrders = subscribeOrdersForAdmin(
+      (list) => {
+        setOrders(list);
+      },
+      (err) => {
+        console.warn('Admin orders live sync warning:', err.message);
+      }
+    );
+    const unsubSellerOrders = subscribeSellerOrdersForAdmin(
+      (list) => {
+        setSellerOrders(list);
+      },
+      (err) => {
+        console.warn('Admin sellerOrders live sync warning:', err.message);
+      }
+    );
     return () => {
       unsubFarmers();
       unsubUsers();
       unsubPartners();
       unsubDeliveryRequests();
       unsubDeliveryAssignments();
+      unsubOrders();
+      unsubSellerOrders();
     };
   }, [isAdmin, liveSubKey]);
 

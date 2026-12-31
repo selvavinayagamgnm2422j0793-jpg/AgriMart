@@ -104,6 +104,18 @@ export function formatFirestoreUserError(
     effectivePath === 'shipments' ||
     effectivePath.startsWith('shipments/');
 
+  const isOrderPath =
+    effectivePath === 'orders' ||
+    effectivePath.startsWith('orders/') ||
+    effectivePath === 'sellerOrders' ||
+    effectivePath.startsWith('sellerOrders/') ||
+    effectivePath === 'commissions' ||
+    effectivePath.startsWith('commissions/') ||
+    effectivePath === 'payments' ||
+    effectivePath.startsWith('payments/') ||
+    effectivePath === 'carts' ||
+    effectivePath.startsWith('carts/');
+
   if (
     lower.includes('permission-denied') ||
     lower.includes('missing or insufficient permissions')
@@ -113,6 +125,9 @@ export function formatFirestoreUserError(
     }
     if (isProductPath) {
       return 'Unable to update this product due to missing permissions. Please confirm you are signed in with your verified, active, approved farmer account that owns this product, and try again.';
+    }
+    if (isOrderPath) {
+      return 'Unable to place your order due to missing permissions. Please verify your email address, ensure your account is active, sign out and sign back in to refresh your session, and try again.';
     }
     if (isDeliveryPath) {
       const target = effectivePath || 'delivery data';

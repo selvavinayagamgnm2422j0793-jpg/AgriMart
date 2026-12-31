@@ -806,7 +806,11 @@ service cloud.firestore {
     }
 
     match /products/{productId} {
-      allow get: if isValidId(productId) && (existing().status == 'active' || isOwner(existing().sellerId) || isAdmin());
+      allow get: if isValidId(productId) && (
+        (resource == null && isSignedIn()) ||
+        isAdmin() ||
+        (resource != null && (existing().status == 'active' || isOwner(existing().sellerId)))
+      );
       allow list: if existing().status == 'active' || isAdmin() || (isSignedIn() && existing().sellerId == request.auth.uid);
       allow create: if isValidId(productId) && isVerified() && isValidProduct(incoming()) &&
         incoming().createdAt == request.time &&
@@ -867,10 +871,24 @@ service cloud.firestore {
         ) ||
         (
           isActiveUser() &&
+          existing().status == 'active' &&
           isNonNegNum(incoming().stock) && incoming().stock <= 1000000 &&
           isNonNegNum(incoming().soldCount) &&
           incoming().stock < existing().stock &&
-          incoming().soldCount > existing().soldCount &&
+          (
+            (
+              ('soldCount' in existing()) &&
+              (existing().soldCount is int || existing().soldCount is float) &&
+              incoming().soldCount > existing().soldCount &&
+              ((existing().stock - incoming().stock) - (incoming().soldCount - existing().soldCount)) <= 0.001 &&
+              ((incoming().soldCount - existing().soldCount) - (existing().stock - incoming().stock)) <= 0.001
+            ) ||
+            (
+              (!('soldCount' in existing()) || !(existing().soldCount is int || existing().soldCount is float)) &&
+              incoming().soldCount >= (existing().stock - incoming().stock) - 0.001 &&
+              incoming().soldCount <= (existing().stock - incoming().stock) + 0.001
+            )
+          ) &&
           incoming().updatedAt == request.time &&
           incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'soldCount', 'updatedAt'])
         ) ||
@@ -892,8 +910,9 @@ service cloud.firestore {
       allow create: if isValidId(userId) && isOwner(userId) && isActiveUser() && isValidCart(incoming()) &&
         incoming().userId == request.auth.uid && incoming().updatedAt == request.time;
       allow update: if isValidId(userId) && isValidCart(incoming()) && isOwner(userId) && isActiveUser() &&
-        incoming().userId == existing().userId && incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['items', 'updatedAt']);
+        incoming().userId == request.auth.uid &&
+        (!('userId' in existing()) || incoming().userId == existing().userId) && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['userId', 'items', 'updatedAt']);
       allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
     }
 
@@ -927,9 +946,12 @@ service cloud.firestore {
 
     match /orders/{orderId} {
       allow get: if isValidId(orderId) && (
-        isOwner(existing().customerId) ||
+        (resource == null && isActiveUser()) ||
         isAdmin() ||
-        ('assignedPartnerId' in existing() && isOwner(existing().assignedPartnerId))
+        (resource != null && (
+          isOwner(existing().customerId) ||
+          ('assignedPartnerId' in existing() && isOwner(existing().assignedPartnerId))
+        ))
       );
       allow list: if isSignedIn() && (
         existing().customerId == request.auth.uid ||
@@ -941,6 +963,9 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         incoming().orderStatus in ['Pending Payment', 'Confirmed'] &&
+        (!('deliveryStatus' in incoming()) || incoming().deliveryStatus == 'pending') &&
+        (!('assignedPartnerId' in incoming()) || incoming().assignedPartnerId == '') &&
+        incoming().discount <= incoming().subtotal &&
         (
           (incoming().paymentMethod == 'cod' && incoming().paymentStatus == 'pending') ||
           (incoming().paymentMethod == 'razorpay' && incoming().paymentStatus in ['pending', 'paid'] && ('razorpayPaymentId' in incoming()))
@@ -1004,10 +1029,13 @@ service cloud.firestore {
         existing().sellerId == request.auth.uid ||
         ('deliveryPartnerId' in existing() && existing().deliveryPartnerId == request.auth.uid)
       );
-      allow create: if isValidId(sellerOrderId) && isVerified() && isValidSellerOrder(incoming()) &&
+      allow create: if isValidId(sellerOrderId) && isActiveUser() && isValidSellerOrder(incoming()) &&
         incoming().customerId == request.auth.uid &&
+        incoming().status in ['Pending Payment', 'Confirmed'] &&
+        (!('deliveryPartnerId' in incoming()) || incoming().deliveryPartnerId == '') &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/orders/$(incoming().mainOrderId));
       allow update: if isValidId(sellerOrderId) && (
         (
           isAdmin() &&
@@ -1057,10 +1085,14 @@ service cloud.firestore {
     match /payments/{paymentId} {
       allow get: if isValidId(paymentId) && (isOwner(existing().customerId) || isAdmin());
       allow list: if isSignedIn() && (existing().customerId == request.auth.uid || isAdmin());
-      allow create: if isValidId(paymentId) && isVerified() && isValidPayment(incoming()) &&
+      allow create: if isValidId(paymentId) && isActiveUser() && isValidPayment(incoming()) &&
         incoming().customerId == request.auth.uid &&
         incoming().createdAt == request.time &&
-        (isAdmin() || incoming().status in ['pending', 'paid']);
+        (
+          isAdmin() ||
+          (incoming().provider == 'cod' && incoming().status == 'pending' && incoming().verifiedOnServer == false) ||
+          (incoming().provider == 'razorpay' && incoming().status in ['pending', 'paid'])
+        );
       allow update: if isValidId(paymentId) && isValidPayment(incoming()) && isAdmin();
       allow delete: if isValidId(paymentId) && isAdmin();
     }
@@ -1068,9 +1100,10 @@ service cloud.firestore {
     match /commissions/{commissionId} {
       allow get: if isValidId(commissionId) && (isOwner(existing().sellerId) || isAdmin());
       allow list: if isSignedIn() && (existing().sellerId == request.auth.uid || isAdmin());
-      allow create: if isValidId(commissionId) && isVerified() && isValidCommission(incoming()) &&
+      allow create: if isValidId(commissionId) && isActiveUser() && isValidCommission(incoming()) &&
         incoming().createdAt == request.time &&
-        incoming().status == 'accrued';
+        incoming().status == 'accrued' &&
+        existsAfter(/databases/$(database)/documents/orders/$(incoming().mainOrderId));
       allow update: if isValidId(commissionId) && isValidCommission(incoming()) && isAdmin();
       allow delete: if isValidId(commissionId) && isAdmin();
     }
@@ -1097,10 +1130,13 @@ service cloud.firestore {
         existing().sellerId == request.auth.uid ||
         ('deliveryPartnerId' in existing() && existing().deliveryPartnerId == request.auth.uid)
       );
-      allow create: if isValidId(shipmentId) && isVerified() && isValidShipment(incoming()) &&
+      allow create: if isValidId(shipmentId) && isActiveUser() && isValidShipment(incoming()) &&
         incoming().customerId == request.auth.uid &&
+        incoming().status in ['Pending Payment', 'Confirmed'] &&
+        (!('deliveryPartnerId' in incoming()) || incoming().deliveryPartnerId == '') &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/orders/$(incoming().mainOrderId));
       allow update: if isValidId(shipmentId) && (
         (
           isAdmin() &&
@@ -1316,7 +1352,7 @@ service cloud.firestore {
         ('assignedPartnerId' in existing() && existing().assignedPartnerId == request.auth.uid) ||
         existing().updatedBy == request.auth.uid
       );
-      allow create: if isValidId(eventId) && isVerified() && isValidTrackingEvent(incoming()) &&
+      allow create: if isValidId(eventId) && isActiveUser() && isValidTrackingEvent(incoming()) &&
         incoming().updatedBy == request.auth.uid &&
         incoming().timestamp == request.time &&
         (

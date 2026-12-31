@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { CheckCircle2, CreditCard, Loader2, MapPin, Plus, ShieldCheck, Store, Truck } from 'lucide-react';
 import { getDistrictsForState, INDIAN_STATES } from '../constants/indiaLocations';
 import { useAuth } from '../context/AuthContext';
@@ -63,11 +63,15 @@ export function CheckoutPage({ navigate }: CheckoutPageProps) {
     serverStatus.razorpayConfigured ? 'razorpay' : 'cod'
   );
   const [placing, setPlacing] = useState(false);
+  const placingRef = useRef(false);
+  const [attemptNonce, setAttemptNonce] = useState(() => Math.random().toString(36).slice(2, 8));
   const [error, setError] = useState('');
   const [confirmation, setConfirmation] = useState<{
     orderNumber: string;
     sellerOrderNumbers: string[];
     paymentLabel: string;
+    deliveryFee: number;
+    total: number;
   } | null>(null);
 
   useEffect(() => {
@@ -117,6 +121,20 @@ export function CheckoutPage({ navigate }: CheckoutPageProps) {
   const tax = Number((((cartSubtotal - discountAmount) * settings.taxRatePercent) / 100).toFixed(2));
   const grandTotal = Number(Math.max(0, cartSubtotal - discountAmount + shippingFee + tax).toFixed(2));
 
+  // Stable idempotency key per checkout snapshot prevents duplicate orders on double-clicks/retries
+  const idempotencyKey = useMemo(() => {
+    const cartSig = cart
+      .map((i) => `${i.productId}:${i.quantity}`)
+      .sort()
+      .join('|');
+    const raw = `${firebaseUser?.uid || 'anon'}|${selectedAddrId}|${paymentMethod}|${appliedCoupon?.code || ''}|${cartSig}|${attemptNonce}`;
+    let hash = 5381;
+    for (let i = 0; i < raw.length; i++) {
+      hash = ((hash << 5) + hash + raw.charCodeAt(i)) | 0;
+    }
+    return `chk_${Math.abs(hash).toString(36)}_${attemptNonce}`;
+  }, [firebaseUser?.uid, selectedAddrId, paymentMethod, appliedCoupon?.code, cart, attemptNonce]);
+
   const applyCoupon = () => {
     const code = couponInput.trim().toUpperCase();
     const match = coupons.find((c) => c.code.toUpperCase() === code && c.active);
@@ -163,6 +181,9 @@ export function CheckoutPage({ navigate }: CheckoutPageProps) {
   };
 
   const handlePlaceOrder = async () => {
+    if (placingRef.current || placing) {
+      return;
+    }
     if (!firebaseUser) {
       navigate({ page: 'login' });
       return;
@@ -193,6 +214,7 @@ export function CheckoutPage({ navigate }: CheckoutPageProps) {
       pinCode: addr.pinCode,
     };
 
+    placingRef.current = true;
     setError('');
     setPlacing(true);
 
@@ -213,12 +235,15 @@ export function CheckoutPage({ navigate }: CheckoutPageProps) {
           paymentMethod: 'cod',
           paymentStatus: 'pending',
           verifiedOnServer: false,
+          idempotencyKey,
         });
         clearCart();
+        setAttemptNonce(Math.random().toString(36).slice(2, 8));
         void refreshCatalog();
+        pushToast(`Order ${res.orderNumber} placed successfully!`, 'success');
         setConfirmation({
           ...res,
-          paymentLabel: 'Cash on Delivery (Pending collection)',
+          paymentLabel: 'Cash on Delivery (Confirmed · Pay on delivery)',
         });
         return;
       }
@@ -299,9 +324,12 @@ export function CheckoutPage({ navigate }: CheckoutPageProps) {
                 razorpayOrderId: resp.razorpay_order_id,
                 razorpayPaymentId: resp.razorpay_payment_id,
                 verifiedOnServer: true,
+                idempotencyKey,
               });
               clearCart();
+              setAttemptNonce(Math.random().toString(36).slice(2, 8));
               void refreshCatalog();
+              pushToast(`Order ${placed.orderNumber} placed successfully!`, 'success');
               setConfirmation({
                 ...placed,
                 paymentLabel: `Paid via Razorpay (Verified · ${resp.razorpay_payment_id})`,
@@ -317,6 +345,7 @@ export function CheckoutPage({ navigate }: CheckoutPageProps) {
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Checkout failed.');
     } finally {
+      placingRef.current = false;
       setPlacing(false);
     }
   };
@@ -329,10 +358,24 @@ export function CheckoutPage({ navigate }: CheckoutPageProps) {
             <CheckCircle2 className="w-8 h-8" />
           </div>
           <div>
+            <p className="text-xs font-semibold uppercase tracking-wide text-leaf-700 mb-1">
+              Order Placed Successfully
+            </p>
             <h1 className="font-display text-2xl font-bold text-charcoal-900">
               Order {confirmation.orderNumber} Confirmed
             </h1>
             <p className="text-sm text-charcoal-500 mt-1">{confirmation.paymentLabel}</p>
+            <p className="text-xs text-charcoal-700 mt-2">
+              Total:{' '}
+              <strong className="text-forest-900 tabular-nums">
+                ₹{confirmation.total.toFixed(2)}
+              </strong>
+              {' · '}
+              Delivery Charge:{' '}
+              <strong className="text-forest-900 tabular-nums">
+                {confirmation.deliveryFee === 0 ? 'Free' : `₹${confirmation.deliveryFee.toFixed(2)}`}
+              </strong>
+            </p>
           </div>
           <div className="bg-canvas-50 rounded-xl p-5 text-left space-y-2 border border-border-hairline">
             <p className="text-xs font-semibold text-charcoal-700">
@@ -345,16 +388,17 @@ export function CheckoutPage({ navigate }: CheckoutPageProps) {
               </div>
             ))}
             <p className="text-xs text-leaf-700 font-medium pt-2 border-t border-border-hairline">
-              Delivery request queued for approved Uzhavan Direct delivery partners. Track live updates in My Orders.
+              Delivery request queued for approved delivery agents on the Delivery Portal. Track live updates in My Orders.
             </p>
           </div>
           <div className="flex flex-wrap justify-center gap-3">
             <button
               type="button"
               onClick={() => navigate({ page: 'customer', tab: 'orders' })}
-              className="px-6 py-2.5 rounded-lg bg-forest-900 text-white text-sm font-semibold cursor-pointer"
+              className="px-6 py-2.5 rounded-lg bg-forest-900 text-white text-sm font-semibold cursor-pointer inline-flex items-center gap-2"
             >
-              Track Orders
+              <Truck className="w-4 h-4" />
+              Track Order
             </button>
             <button
               type="button"
