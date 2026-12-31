@@ -92,6 +92,17 @@ export function formatFirestoreUserError(
   const isFarmerVerificationPath =
     effectivePath.startsWith('farmerProfiles') || effectivePath.startsWith('stores');
   const isProductPath = effectivePath === 'products' || effectivePath.startsWith('products/');
+  const isDeliveryPath =
+    effectivePath === 'deliveryPartners' ||
+    effectivePath.startsWith('deliveryPartners/') ||
+    effectivePath === 'deliveryRequests' ||
+    effectivePath.startsWith('deliveryRequests/') ||
+    effectivePath === 'deliveryAssignments' ||
+    effectivePath.startsWith('deliveryAssignments/') ||
+    effectivePath === 'trackingEvents' ||
+    effectivePath.startsWith('trackingEvents/') ||
+    effectivePath === 'shipments' ||
+    effectivePath.startsWith('shipments/');
 
   if (
     lower.includes('permission-denied') ||
@@ -102,6 +113,10 @@ export function formatFirestoreUserError(
     }
     if (isProductPath) {
       return 'Unable to update this product due to missing permissions. Please confirm you are signed in with your verified, active, approved farmer account that owns this product, and try again.';
+    }
+    if (isDeliveryPath) {
+      const target = effectivePath || 'delivery data';
+      return `Missing or insufficient permissions for ${target}. Please ensure you are signed in with a verified authorized account (Admin, assigned Delivery Partner, or order participant) and that the latest Firestore security rules are published.`;
     }
     return 'You do not have permission to perform this action right now. Please verify your account status and sign in again if needed.';
   }

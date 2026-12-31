@@ -12,7 +12,7 @@ import {
   where,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { db, formatFirestoreUserError, handleFirestoreError, OperationType } from '../lib/firebase';
 import { createNotification, makeSafeId } from './marketplaceService';
 import type {
   DeliveryAssignment,
@@ -264,7 +264,37 @@ export function subscribeAllDeliveryRequestsForAdmin(
       onData(list);
     },
     (err) => {
-      if (onError) onError(err);
+      const code =
+        err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : 'unknown';
+      console.error('Admin real-time deliveryRequests listener error:', { code, path: 'deliveryRequests' });
+      onError?.(new Error(formatFirestoreUserError(err, 'deliveryRequests')));
+    }
+  );
+}
+
+export function subscribeAllDeliveryAssignmentsForAdmin(
+  onData: (assignments: DeliveryAssignment[]) => void,
+  onError?: (err: Error) => void,
+  max = 100
+): Unsubscribe {
+  const q = query(collection(db, 'deliveryAssignments'), limit(max));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<DeliveryAssignment, 'id'>) }))
+        .sort((a, b) => (b.acceptedAt?.seconds || 0) - (a.acceptedAt?.seconds || 0));
+      onData(list);
+    },
+    (err) => {
+      const code =
+        err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : 'unknown';
+      console.error('Admin real-time deliveryAssignments listener error:', { code, path: 'deliveryAssignments' });
+      onError?.(new Error(formatFirestoreUserError(err, 'deliveryAssignments')));
     }
   );
 }

@@ -37,7 +37,9 @@ service cloud.firestore {
 
     function isAdmin() {
       return isVerified() && (
-        request.auth.token.email == 'selvavinayagam603@gmail.com' ||
+        ('email' in request.auth.token &&
+          request.auth.token.email is string &&
+          request.auth.token.email.lower() == 'selvavinayagam603@gmail.com') ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
@@ -943,38 +945,47 @@ service cloud.firestore {
           (incoming().paymentMethod == 'cod' && incoming().paymentStatus == 'pending') ||
           (incoming().paymentMethod == 'razorpay' && incoming().paymentStatus in ['pending', 'paid'] && ('razorpayPaymentId' in incoming()))
         );
-      allow update: if isValidId(orderId) && isValidOrder(incoming()) && (
-        isAdmin() ||
+      allow update: if isValidId(orderId) && (
         (
-          isOwner(existing().customerId) && isVerified() &&
-          incoming().customerId == existing().customerId &&
-          incoming().paymentStatus == existing().paymentStatus &&
-          incoming().total == existing().total &&
-          existing().orderStatus in ['Pending Payment', 'Confirmed'] &&
-          incoming().orderStatus == 'Cancelled' &&
+          isAdmin() &&
           incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['orderStatus', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['assignedPartnerId', 'assignedPartnerName', 'assignedPartnerPhone', 'deliveryStatus', 'orderStatus', 'updatedAt'])
         ) ||
         (
-          isApprovedDeliveryPartner() && isActiveUser() &&
-          (!('assignedPartnerId' in existing()) || existing().assignedPartnerId == '' || existing().assignedPartnerId == null) &&
-          incoming().assignedPartnerId == request.auth.uid &&
-          incoming().customerId == existing().customerId &&
-          incoming().total == existing().total &&
-          incoming().paymentStatus == existing().paymentStatus &&
-          incoming().deliveryStatus == 'accepted' &&
-          incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['assignedPartnerId', 'assignedPartnerName', 'assignedPartnerPhone', 'deliveryStatus', 'updatedAt'])
-        ) ||
-        (
-          'assignedPartnerId' in existing() && isOwner(existing().assignedPartnerId) && isApprovedDeliveryPartner() && isActiveUser() &&
-          incoming().customerId == existing().customerId &&
-          incoming().total == existing().total &&
-          incoming().paymentStatus == existing().paymentStatus &&
-          incoming().assignedPartnerId == existing().assignedPartnerId &&
-          incoming().deliveryStatus in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered'] &&
-          incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['deliveryStatus', 'orderStatus', 'updatedAt'])
+          isValidOrder(incoming()) && (
+            isAdmin() ||
+            (
+              isOwner(existing().customerId) && isVerified() &&
+              incoming().customerId == existing().customerId &&
+              incoming().paymentStatus == existing().paymentStatus &&
+              incoming().total == existing().total &&
+              existing().orderStatus in ['Pending Payment', 'Confirmed'] &&
+              incoming().orderStatus == 'Cancelled' &&
+              incoming().updatedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['orderStatus', 'updatedAt'])
+            ) ||
+            (
+              isApprovedDeliveryPartner() && isActiveUser() &&
+              (!('assignedPartnerId' in existing()) || existing().assignedPartnerId == '' || existing().assignedPartnerId == null) &&
+              incoming().assignedPartnerId == request.auth.uid &&
+              incoming().customerId == existing().customerId &&
+              incoming().total == existing().total &&
+              incoming().paymentStatus == existing().paymentStatus &&
+              incoming().deliveryStatus == 'accepted' &&
+              incoming().updatedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['assignedPartnerId', 'assignedPartnerName', 'assignedPartnerPhone', 'deliveryStatus', 'updatedAt'])
+            ) ||
+            (
+              'assignedPartnerId' in existing() && isOwner(existing().assignedPartnerId) && isApprovedDeliveryPartner() && isActiveUser() &&
+              incoming().customerId == existing().customerId &&
+              incoming().total == existing().total &&
+              incoming().paymentStatus == existing().paymentStatus &&
+              incoming().assignedPartnerId == existing().assignedPartnerId &&
+              incoming().deliveryStatus in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered'] &&
+              incoming().updatedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['deliveryStatus', 'orderStatus', 'updatedAt'])
+            )
+          )
         )
       );
       allow delete: if isValidId(orderId) && isAdmin();
@@ -997,38 +1008,47 @@ service cloud.firestore {
         incoming().customerId == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isValidId(sellerOrderId) && isValidSellerOrder(incoming()) && (
-        isAdmin() ||
+      allow update: if isValidId(sellerOrderId) && (
         (
-          isOwner(existing().sellerId) && isApprovedFarmer() && isActiveUser() &&
-          existing().status != 'Refunded' &&
-          existing().status != 'Cancelled' &&
-          incoming().status in ['Confirmed', 'Processing', 'Ready for Pickup', 'Cancelled'] &&
+          isAdmin() &&
           incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['deliveryPartnerId', 'deliveryPartnerName', 'deliveryPartnerPhone', 'status', 'updatedAt'])
         ) ||
         (
-          isApprovedDeliveryPartner() && isActiveUser() &&
-          (!('deliveryPartnerId' in existing()) || existing().deliveryPartnerId == '') &&
-          incoming().deliveryPartnerId == request.auth.uid &&
-          incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['deliveryPartnerId', 'deliveryPartnerName', 'deliveryPartnerPhone', 'updatedAt'])
-        ) ||
-        (
-          'deliveryPartnerId' in existing() && isOwner(existing().deliveryPartnerId) && isApprovedDeliveryPartner() && isActiveUser() &&
-          existing().status != 'Refunded' &&
-          incoming().status in ['Confirmed', 'Ready for Pickup', 'Picked Up', 'In Transit', 'Out for Delivery', 'Delivered'] &&
-          incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
-        ) ||
-        (
-          isOwner(existing().customerId) && isActiveUser() &&
-          (
-            (existing().status in ['Pending Payment', 'Confirmed'] && incoming().status == 'Cancelled') ||
-            (existing().status == 'Delivered' && incoming().status == 'Return Requested')
-          ) &&
-          incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancellationReason', 'returnReason', 'updatedAt'])
+          isValidSellerOrder(incoming()) && (
+            isAdmin() ||
+            (
+              isOwner(existing().sellerId) && isApprovedFarmer() && isActiveUser() &&
+              existing().status != 'Refunded' &&
+              existing().status != 'Cancelled' &&
+              incoming().status in ['Confirmed', 'Processing', 'Ready for Pickup', 'Cancelled'] &&
+              incoming().updatedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            ) ||
+            (
+              isApprovedDeliveryPartner() && isActiveUser() &&
+              (!('deliveryPartnerId' in existing()) || existing().deliveryPartnerId == '') &&
+              incoming().deliveryPartnerId == request.auth.uid &&
+              incoming().updatedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['deliveryPartnerId', 'deliveryPartnerName', 'deliveryPartnerPhone', 'updatedAt'])
+            ) ||
+            (
+              'deliveryPartnerId' in existing() && isOwner(existing().deliveryPartnerId) && isApprovedDeliveryPartner() && isActiveUser() &&
+              existing().status != 'Refunded' &&
+              incoming().status in ['Confirmed', 'Ready for Pickup', 'Picked Up', 'In Transit', 'Out for Delivery', 'Delivered'] &&
+              incoming().updatedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            ) ||
+            (
+              isOwner(existing().customerId) && isActiveUser() &&
+              (
+                (existing().status in ['Pending Payment', 'Confirmed'] && incoming().status == 'Cancelled') ||
+                (existing().status == 'Delivered' && incoming().status == 'Return Requested')
+              ) &&
+              incoming().updatedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancellationReason', 'returnReason', 'updatedAt'])
+            )
+          )
         )
       );
       allow delete: if isValidId(sellerOrderId) && isAdmin();
@@ -1081,24 +1101,33 @@ service cloud.firestore {
         incoming().customerId == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isValidId(shipmentId) && isValidShipment(incoming()) && (
-        isAdmin() ||
+      allow update: if isValidId(shipmentId) && (
         (
-          isApprovedDeliveryPartner() && isActiveUser() &&
-          (!('deliveryPartnerId' in existing()) || existing().deliveryPartnerId == '') &&
-          incoming().deliveryPartnerId == request.auth.uid &&
+          isAdmin() &&
           incoming().updatedAt == request.time &&
           incoming().diff(existing()).affectedKeys().hasOnly(['deliveryPartnerId', 'deliveryPartnerName', 'status', 'history', 'updatedAt'])
         ) ||
         (
-          'deliveryPartnerId' in existing() && isOwner(existing().deliveryPartnerId) && isApprovedDeliveryPartner() && isActiveUser() &&
-          incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'history', 'updatedAt'])
-        ) ||
-        (
-          isOwner(existing().sellerId) && isApprovedFarmer() && isActiveUser() &&
-          incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'history', 'updatedAt'])
+          isValidShipment(incoming()) && (
+            isAdmin() ||
+            (
+              isApprovedDeliveryPartner() && isActiveUser() &&
+              (!('deliveryPartnerId' in existing()) || existing().deliveryPartnerId == '') &&
+              incoming().deliveryPartnerId == request.auth.uid &&
+              incoming().updatedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['deliveryPartnerId', 'deliveryPartnerName', 'status', 'history', 'updatedAt'])
+            ) ||
+            (
+              'deliveryPartnerId' in existing() && isOwner(existing().deliveryPartnerId) && isApprovedDeliveryPartner() && isActiveUser() &&
+              incoming().updatedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'history', 'updatedAt'])
+            ) ||
+            (
+              isOwner(existing().sellerId) && isApprovedFarmer() && isActiveUser() &&
+              incoming().updatedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'history', 'updatedAt'])
+            )
+          )
         )
       );
       allow delete: if isValidId(shipmentId) && isAdmin();
@@ -1113,14 +1142,33 @@ service cloud.firestore {
         incoming().verificationStatus == 'pending' &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isValidId(partnerId) && isValidDeliveryPartner(incoming()) && (
-        isAdmin() ||
+      allow update: if isValidId(partnerId) && (
+        (
+          isAdmin() &&
+          incoming().verificationStatus in ['pending', 'approved', 'rejected', 'suspended'] &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['verificationStatus', 'updatedAt'])
+        ) ||
         (
           isOwner(partnerId) && isVerified() &&
-          incoming().userId == existing().userId &&
           incoming().verificationStatus == existing().verificationStatus &&
+          (!('userId' in existing()) || incoming().userId == existing().userId) &&
           incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'vehicleType', 'state', 'district', 'isAvailable', 'fcmTokens', 'updatedAt'])
+          (!('isAvailable' in incoming()) || incoming().isAvailable is bool) &&
+          (!('fcmTokens' in incoming()) || isValidStringList(incoming(), 'fcmTokens', 10)) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['isAvailable', 'fcmTokens', 'updatedAt'])
+        ) ||
+        (
+          isValidDeliveryPartner(incoming()) && (
+            isAdmin() ||
+            (
+              isOwner(partnerId) && isVerified() &&
+              incoming().userId == existing().userId &&
+              incoming().verificationStatus == existing().verificationStatus &&
+              incoming().updatedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'vehicleType', 'state', 'district', 'isAvailable', 'fcmTokens', 'updatedAt'])
+            )
+          )
         )
       );
       allow delete: if isValidId(partnerId) && isAdmin();
@@ -1149,46 +1197,57 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         existsAfter(/databases/$(database)/documents/orders/$(incoming().orderId));
-      allow update: if isValidId(requestId) && isValidDeliveryRequest(incoming()) && (
-        isAdmin() ||
+      allow update: if isValidId(requestId) && (
         (
-          isApprovedDeliveryPartner() && isActiveUser() &&
-          existing().status == 'pending' &&
-          existing().assignedPartnerId == null &&
-          incoming().status == 'accepted' &&
-          incoming().assignedPartnerId == request.auth.uid &&
-          incoming().orderId == existing().orderId &&
-          incoming().sellerOrderId == existing().sellerOrderId &&
-          incoming().customerId == existing().customerId &&
-          incoming().deliveryFee == existing().deliveryFee &&
+          isAdmin() &&
+          (!('assignedPartnerId' in incoming()) || incoming().assignedPartnerId == null || isValidId(incoming().assignedPartnerId)) &&
+          incoming().status in ['pending', 'accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered', 'cancelled'] &&
           incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'assignedPartnerId', 'assignedPartnerName', 'assignedPartnerPhone', 'updatedAt']) &&
-          existsAfter(/databases/$(database)/documents/deliveryAssignments/$(requestId))
+          incoming().diff(existing()).affectedKeys().hasOnly(['assignedPartnerId', 'assignedPartnerName', 'assignedPartnerPhone', 'status', 'updatedAt'])
         ) ||
         (
-          isApprovedDeliveryPartner() && isActiveUser() &&
-          existing().status == 'pending' &&
-          existing().assignedPartnerId == null &&
-          incoming().status == 'pending' &&
-          incoming().assignedPartnerId == null &&
-          incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['rejectedBy', 'updatedAt'])
-        ) ||
-        (
-          isApprovedDeliveryPartner() && isActiveUser() &&
-          existing().assignedPartnerId == request.auth.uid &&
-          incoming().assignedPartnerId == existing().assignedPartnerId &&
-          incoming().orderId == existing().orderId &&
-          incoming().customerId == existing().customerId &&
-          incoming().deliveryFee == existing().deliveryFee &&
-          incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'liveLocation', 'updatedAt']) &&
-          (
-            incoming().status == existing().status ||
-            (existing().status == 'accepted' && incoming().status == 'pickup_confirmed') ||
-            (existing().status == 'pickup_confirmed' && incoming().status == 'picked_up') ||
-            (existing().status == 'picked_up' && incoming().status == 'out_for_delivery') ||
-            (existing().status == 'out_for_delivery' && incoming().status == 'delivered')
+          isValidDeliveryRequest(incoming()) && (
+            isAdmin() ||
+            (
+              isApprovedDeliveryPartner() && isActiveUser() &&
+              existing().status == 'pending' &&
+              existing().assignedPartnerId == null &&
+              incoming().status == 'accepted' &&
+              incoming().assignedPartnerId == request.auth.uid &&
+              incoming().orderId == existing().orderId &&
+              incoming().sellerOrderId == existing().sellerOrderId &&
+              incoming().customerId == existing().customerId &&
+              incoming().deliveryFee == existing().deliveryFee &&
+              incoming().updatedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'assignedPartnerId', 'assignedPartnerName', 'assignedPartnerPhone', 'updatedAt']) &&
+              existsAfter(/databases/$(database)/documents/deliveryAssignments/$(requestId))
+            ) ||
+            (
+              isApprovedDeliveryPartner() && isActiveUser() &&
+              existing().status == 'pending' &&
+              existing().assignedPartnerId == null &&
+              incoming().status == 'pending' &&
+              incoming().assignedPartnerId == null &&
+              incoming().updatedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['rejectedBy', 'updatedAt'])
+            ) ||
+            (
+              isApprovedDeliveryPartner() && isActiveUser() &&
+              existing().assignedPartnerId == request.auth.uid &&
+              incoming().assignedPartnerId == existing().assignedPartnerId &&
+              incoming().orderId == existing().orderId &&
+              incoming().customerId == existing().customerId &&
+              incoming().deliveryFee == existing().deliveryFee &&
+              incoming().updatedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'liveLocation', 'updatedAt']) &&
+              (
+                incoming().status == existing().status ||
+                (existing().status == 'accepted' && incoming().status == 'pickup_confirmed') ||
+                (existing().status == 'pickup_confirmed' && incoming().status == 'picked_up') ||
+                (existing().status == 'picked_up' && incoming().status == 'out_for_delivery') ||
+                (existing().status == 'out_for_delivery' && incoming().status == 'delivered')
+              )
+            )
           )
         )
       );
@@ -1215,18 +1274,28 @@ service cloud.firestore {
         incoming().acceptedAt == request.time &&
         incoming().updatedAt == request.time &&
         getAfter(/databases/$(database)/documents/deliveryRequests/$(assignmentId)).data.assignedPartnerId == request.auth.uid;
-      allow update: if isValidId(assignmentId) && isValidDeliveryAssignment(incoming()) && (
-        isAdmin() ||
+      allow update: if isValidId(assignmentId) && (
         (
-          isOwner(existing().partnerId) && isApprovedDeliveryPartner() && isActiveUser() &&
-          incoming().partnerId == existing().partnerId &&
-          incoming().requestId == existing().requestId &&
-          incoming().orderId == existing().orderId &&
-          incoming().deliveryFee == existing().deliveryFee &&
-          incoming().acceptedAt == existing().acceptedAt &&
+          isAdmin() &&
+          incoming().status in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered', 'cancelled'] &&
           incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'completedAt', 'updatedAt']) &&
-          incoming().status in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered']
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'completedAt', 'updatedAt'])
+        ) ||
+        (
+          isValidDeliveryAssignment(incoming()) && (
+            isAdmin() ||
+            (
+              isOwner(existing().partnerId) && isApprovedDeliveryPartner() && isActiveUser() &&
+              incoming().partnerId == existing().partnerId &&
+              incoming().requestId == existing().requestId &&
+              incoming().orderId == existing().orderId &&
+              incoming().deliveryFee == existing().deliveryFee &&
+              incoming().acceptedAt == existing().acceptedAt &&
+              incoming().updatedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'completedAt', 'updatedAt']) &&
+              incoming().status in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered']
+            )
+          )
         )
       );
       allow delete: if isValidId(assignmentId) && isAdmin();

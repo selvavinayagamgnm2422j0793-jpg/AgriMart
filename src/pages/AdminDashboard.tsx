@@ -58,6 +58,7 @@ import {
   seedStarterCatalog,
   subscribeAdminProducts,
   subscribeCategories,
+  subscribeDeliveryPartnersForAdmin,
   subscribeFarmerProfilesForAdmin,
   subscribeUsersForAdmin,
   updateProduct,
@@ -70,6 +71,7 @@ import {
 import {
   EXTERNAL_DELIVERY_APP_URL,
   formatDeliveryStatusLabel,
+  subscribeAllDeliveryAssignmentsForAdmin,
   subscribeAllDeliveryRequestsForAdmin,
 } from '../services/deliveryService';
 import type {
@@ -78,6 +80,7 @@ import type {
   Category,
   CommissionRecord,
   Coupon,
+  DeliveryAssignment,
   DeliveryPartner,
   DeliveryRequest,
   FarmerProfile,
@@ -113,6 +116,7 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
   const [sellerOrders, setSellerOrders] = useState<SellerOrder[]>([]);
   const [shipments, setShipments] = useState<ShipmentRecord[]>([]);
   const [deliveryRequests, setDeliveryRequests] = useState<DeliveryRequest[]>([]);
+  const [deliveryAssignments, setDeliveryAssignments] = useState<DeliveryAssignment[]>([]);
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
   const [commissions, setCommissions] = useState<CommissionRecord[]>([]);
   const [payouts, setPayouts] = useState<PayoutRecord[]>([]);
@@ -155,8 +159,13 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
   const [actionBusy, setActionBusy] = useState(false);
   const [farmersLoadError, setFarmersLoadError] = useState('');
   const [usersLoadError, setUsersLoadError] = useState('');
+  const [deliveryPartnersLoadError, setDeliveryPartnersLoadError] = useState('');
+  const [deliveryRequestsLoadError, setDeliveryRequestsLoadError] = useState('');
+  const [deliveryAssignmentsLoadError, setDeliveryAssignmentsLoadError] = useState('');
   const [farmerActionUid, setFarmerActionUid] = useState<string | null>(null);
   const [farmerActionError, setFarmerActionError] = useState('');
+  const [partnerActionId, setPartnerActionId] = useState<string | null>(null);
+  const [partnerActionError, setPartnerActionError] = useState('');
   const [liveSubKey, setLiveSubKey] = useState(0);
 
   const duplicateAccountWarnings = useMemo(() => {
@@ -182,8 +191,7 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [dp, o, so, sh, pay, com, po, cp, tk, aud] = await Promise.all([
-        fetchAdminCollection<Omit<DeliveryPartner, 'id'>>('deliveryPartners'),
+      const [o, so, sh, pay, com, po, cp, tk, aud] = await Promise.all([
         fetchAdminCollection<Omit<Order, 'id'>>('orders'),
         fetchAdminCollection<Omit<SellerOrder, 'id'>>('sellerOrders'),
         fetchAdminCollection<Omit<ShipmentRecord, 'id'>>('shipments'),
@@ -194,7 +202,6 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
         fetchAdminCollection<Omit<SupportTicket, 'id'>>('supportTickets'),
         fetchAdminCollection<Omit<AuditLog, 'id'>>('auditLogs'),
       ]);
-      setPartners(dp);
       setOrders(o);
       setSellerOrders(so);
       setShipments(sh);
@@ -212,7 +219,6 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
   useEffect(() => {
     if (!isAdmin) return;
     void loadAll();
-    const unsubDelivery = subscribeAllDeliveryRequestsForAdmin(setDeliveryRequests);
     const unsubCategories = subscribeCategories(
       (list) => {
         setCategories(list);
@@ -231,17 +237,20 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
       }
     );
     return () => {
-      unsubDelivery();
       unsubCategories();
       unsubProducts();
     };
   }, [isAdmin]);
 
-  // Real-time listeners for farmerProfiles and users so pending counts and approvals stay live
+  // Real-time listeners for farmerProfiles, users, deliveryPartners, deliveryRequests, and deliveryAssignments
   useEffect(() => {
     if (!isAdmin) return;
     setFarmersLoadError('');
     setUsersLoadError('');
+    setDeliveryPartnersLoadError('');
+    setDeliveryRequestsLoadError('');
+    setDeliveryAssignmentsLoadError('');
+
     const unsubFarmers = subscribeFarmerProfilesForAdmin(
       (list) => {
         setFarmers(list);
@@ -260,9 +269,45 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
         setUsersLoadError(err.message || 'Unable to load user accounts.');
       }
     );
+    const unsubPartners = subscribeDeliveryPartnersForAdmin(
+      (list) => {
+        setPartners(list);
+        setDeliveryPartnersLoadError('');
+      },
+      (err) => {
+        setDeliveryPartnersLoadError(
+          err.message || 'Missing or insufficient permissions for deliveryPartners.'
+        );
+      }
+    );
+    const unsubDeliveryRequests = subscribeAllDeliveryRequestsForAdmin(
+      (list) => {
+        setDeliveryRequests(list);
+        setDeliveryRequestsLoadError('');
+      },
+      (err) => {
+        setDeliveryRequestsLoadError(
+          err.message || 'Missing or insufficient permissions for deliveryRequests.'
+        );
+      }
+    );
+    const unsubDeliveryAssignments = subscribeAllDeliveryAssignmentsForAdmin(
+      (list) => {
+        setDeliveryAssignments(list);
+        setDeliveryAssignmentsLoadError('');
+      },
+      (err) => {
+        setDeliveryAssignmentsLoadError(
+          err.message || 'Missing or insufficient permissions for deliveryAssignments.'
+        );
+      }
+    );
     return () => {
       unsubFarmers();
       unsubUsers();
+      unsubPartners();
+      unsubDeliveryRequests();
+      unsubDeliveryAssignments();
     };
   }, [isAdmin, liveSubKey]);
 
@@ -275,6 +320,8 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
     const totalCommission = commissions.reduce((s, c) => s + (c.commissionAmount || 0), 0);
     const pendingFarmers = farmers.filter((f) => f.verificationStatus === 'pending').length;
     const approvedFarmers = farmers.filter((f) => f.verificationStatus === 'approved').length;
+    const pendingPartners = partners.filter((dp) => dp.verificationStatus === 'pending').length;
+    const approvedPartners = partners.filter((dp) => dp.verificationStatus === 'approved').length;
     const activeProducts = products.filter((p) => p.status === 'active').length;
     const pendingPayments = orders.filter((o) => o.paymentStatus === 'pending').length;
     const refundRequests = sellerOrders.filter((s) => s.status === 'Return Requested').length;
@@ -283,6 +330,9 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
       totalFarmers: farmers.length,
       pendingFarmers,
       approvedFarmers,
+      totalPartners: partners.length,
+      pendingPartners,
+      approvedPartners,
       totalProducts: products.length,
       activeProducts,
       totalOrders: orders.length,
@@ -583,7 +633,14 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
     { id: 'reports', label: 'View Reports', Icon: FileText },
     { id: 'farmers', label: `Farmers (${metrics.pendingFarmers} pending)`, Icon: Sprout },
     { id: 'orders', label: `Orders & Refunds (${orders.length})`, Icon: ShoppingBag },
-    { id: 'delivery', label: `Delivery Partners (${partners.length})`, Icon: Truck },
+    {
+      id: 'delivery',
+      label:
+        metrics.pendingPartners > 0
+          ? `Delivery Partners (${metrics.pendingPartners} pending)`
+          : `Delivery Partners (${partners.length})`,
+      Icon: Truck,
+    },
     { id: 'products', label: `Manage Products (${products.length})`, Icon: Boxes },
     { id: 'categories', label: `Categories (${categories.length})`, Icon: BarChart3 },
     { id: 'finance', label: 'Commissions & Payouts', Icon: IndianRupee },
@@ -1228,10 +1285,19 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
                                     onChange={(e) => {
                                       const dp = partners.find((x) => x.userId === e.target.value);
                                       if (dp) {
-                                        void adminAssignDeliveryPartner(so, shp, dp).then(() => {
-                                          pushToast(`Assigned ${dp.fullName}`, 'success');
-                                          void loadAll();
-                                        });
+                                        void adminAssignDeliveryPartner(so, shp, dp)
+                                          .then(() => {
+                                            pushToast(`Assigned ${dp.fullName}`, 'success');
+                                            void loadAll();
+                                          })
+                                          .catch((err) => {
+                                            pushToast(
+                                              err instanceof Error
+                                                ? err.message
+                                                : `Failed to assign ${dp.fullName}.`,
+                                              'error'
+                                            );
+                                          });
                                       }
                                     }}
                                     className="px-2.5 py-1.5 rounded border border-border-hairline bg-white text-xs"
@@ -1252,75 +1318,301 @@ export function AdminDashboard({ initialTab = 'overview', navigate }: AdminDashb
                 </div>
               )}
 
-              {tab === 'delivery' && (
-                <div className="space-y-6">
-                  <div className="bg-white border border-border-hairline rounded-2xl p-6 space-y-4">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <h2 className="font-display text-xl font-bold text-forest-900">
-                        Live Delivery Requests ({deliveryRequests.length})
-                      </h2>
-                      <a
-                        href={EXTERNAL_DELIVERY_APP_URL}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="px-3.5 py-2 rounded-lg bg-harvest-500 hover:bg-harvest-600 text-white text-xs font-semibold"
-                      >
-                        Open Delivery Web App →
-                      </a>
-                    </div>
-                    {deliveryRequests.length === 0 ? (
-                      <p className="text-sm text-charcoal-500">No delivery requests dispatched yet.</p>
-                    ) : (
-                      <div className="space-y-2.5">
-                        {deliveryRequests.map((req) => (
-                          <div key={req.id} className="p-3.5 rounded-xl bg-earth-50/70 border border-earth-200 flex flex-wrap justify-between items-center gap-3 text-xs">
-                            <div>
-                              <p className="font-mono font-bold text-forest-900">
-                                {req.sellerOrderNumber} · {req.trackingCode}
-                              </p>
-                              <p className="text-charcoal-700 mt-0.5">
-                                {req.storeName} → {req.deliveryAddress.city}, {req.deliveryAddress.district} · Fee ₹{Number(req.deliveryFee || 0).toFixed(2)}
-                              </p>
-                            </div>
-                            <div className="text-right">
-                              <p className="font-semibold text-leaf-700">
-                                {formatDeliveryStatusLabel(req.status)}
-                              </p>
-                              <p className="text-charcoal-500">
-                                {req.assignedPartnerName
-                                  ? `Partner: ${req.assignedPartnerName}${req.assignedPartnerPhone ? ` (${req.assignedPartnerPhone})` : ''}`
-                                  : `Open · ${req.rejectedBy.length} declined`}
-                              </p>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
+              {tab === 'delivery' && (() => {
+                const sortedPartners = [...partners].sort((a, b) => {
+                  const rank: Record<string, number> = {
+                    pending: 0,
+                    approved: 1,
+                    rejected: 2,
+                    suspended: 3,
+                  };
+                  const diff = (rank[a.verificationStatus] ?? 4) - (rank[b.verificationStatus] ?? 4);
+                  if (diff !== 0) return diff;
+                  return (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0);
+                });
 
-                  <div className="bg-white border border-border-hairline rounded-2xl p-6 space-y-4">
-                    <h2 className="font-display text-xl font-bold text-forest-900">Delivery Partner Approvals</h2>
-                    {partners.length === 0 ? (
-                      <p className="text-sm text-charcoal-500">No delivery partner applications yet.</p>
-                    ) : (
-                      partners.map((dp) => (
-                        <div key={dp.id} className="p-4 rounded-xl bg-canvas-50 border border-border-hairline flex flex-wrap justify-between items-center gap-3">
-                          <div className="text-sm">
-                            <p className="font-bold">{dp.fullName}</p>
-                            <p className="text-xs text-charcoal-500">
-                              {dp.vehicleType} · {dp.district}, {dp.state} · {dp.phone} · Status: {dp.verificationStatus} · {dp.isAvailable === false ? 'Offline' : 'Available'}
-                            </p>
+                const handlePartnerDecision = async (
+                  dp: DeliveryPartner,
+                  nextStatus: DeliveryPartner['verificationStatus']
+                ) => {
+                  const targetId = dp.id || dp.userId;
+                  setPartnerActionError('');
+                  setPartnerActionId(targetId);
+                  try {
+                    await adminSetDeliveryPartnerStatus(dp, nextStatus);
+                    pushToast(
+                      `${dp.fullName} marked ${nextStatus}.`,
+                      nextStatus === 'approved' ? 'success' : 'info'
+                    );
+                  } catch (err) {
+                    const msg =
+                      err instanceof Error
+                        ? err.message
+                        : `Failed to update verification status for ${dp.fullName}.`;
+                    setPartnerActionError(msg);
+                    pushToast(`Could not update ${dp.fullName}: check permissions.`, 'error');
+                  } finally {
+                    setPartnerActionId(null);
+                  }
+                };
+
+                return (
+                  <div className="space-y-6">
+                    <div className="bg-white border border-border-hairline rounded-2xl p-6 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <h2 className="font-display text-xl font-bold text-forest-900">
+                            Live Delivery Requests ({deliveryRequests.length})
+                          </h2>
+                          <p className="text-xs text-charcoal-500 mt-0.5">
+                            Live Firestore updates · {deliveryRequests.filter((r) => r.status === 'pending').length} open · {deliveryRequests.filter((r) => r.status !== 'pending' && r.status !== 'delivered' && r.status !== 'cancelled').length} in progress
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setLiveSubKey((k) => k + 1)}
+                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-border-hairline bg-white hover:bg-canvas-50 text-xs font-semibold text-charcoal-700 cursor-pointer"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            Refresh Live Sync
+                          </button>
+                          <a
+                            href={EXTERNAL_DELIVERY_APP_URL}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-3.5 py-2 rounded-lg bg-harvest-500 hover:bg-harvest-600 text-white text-xs font-semibold"
+                          >
+                            Open Delivery Web App →
+                          </a>
+                        </div>
+                      </div>
+
+                      {deliveryRequestsLoadError ? (
+                        <div className="p-5 rounded-xl bg-red-50 border border-red-200 text-sm text-red-900 space-y-3">
+                          <div className="flex items-start gap-2.5">
+                            <AlertCircle className="w-5 h-5 text-red-700 shrink-0 mt-0.5" />
+                            <div className="space-y-1">
+                              <p className="font-bold">Failed to load live delivery requests</p>
+                              <p className="text-xs text-red-800 break-all">
+                                Firestore denied or could not complete the read on <code>deliveryRequests</code>: {deliveryRequestsLoadError}
+                              </p>
+                            </div>
                           </div>
-                          <div className="flex gap-2">
-                            <button type="button" onClick={() => void adminSetDeliveryPartnerStatus(dp, 'approved').then(loadAll)} className="px-3 py-1.5 rounded-lg bg-fresh-600 text-white text-xs font-semibold cursor-pointer">Approve</button>
-                            <button type="button" onClick={() => void adminSetDeliveryPartnerStatus(dp, 'suspended').then(loadAll)} className="px-3 py-1.5 rounded-lg border border-border-hairline bg-white text-xs font-semibold cursor-pointer">Suspend</button>
+                          <button
+                            type="button"
+                            onClick={() => setLiveSubKey((k) => k + 1)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-red-700 hover:bg-red-800 text-white text-xs font-semibold cursor-pointer"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            Retry Connection
+                          </button>
+                        </div>
+                      ) : deliveryRequests.length === 0 ? (
+                        <p className="text-sm text-charcoal-500">No delivery requests dispatched yet.</p>
+                      ) : (
+                        <div className="space-y-2.5">
+                          {deliveryRequests.map((req) => (
+                            <div key={req.id} className="p-3.5 rounded-xl bg-earth-50/70 border border-earth-200 flex flex-wrap justify-between items-center gap-3 text-xs">
+                              <div>
+                                <p className="font-mono font-bold text-forest-900">
+                                  {req.sellerOrderNumber} · {req.trackingCode}
+                                </p>
+                                <p className="text-charcoal-700 mt-0.5">
+                                  {req.storeName} → {req.deliveryAddress.city}, {req.deliveryAddress.district} · Fee ₹{Number(req.deliveryFee || 0).toFixed(2)}
+                                </p>
+                              </div>
+                              <div className="text-right">
+                                <p className="font-semibold text-leaf-700">
+                                  {formatDeliveryStatusLabel(req.status)}
+                                </p>
+                                <p className="text-charcoal-500">
+                                  {req.assignedPartnerName
+                                    ? `Partner: ${req.assignedPartnerName}${req.assignedPartnerPhone ? ` (${req.assignedPartnerPhone})` : ''}`
+                                    : `Open · ${req.rejectedBy.length} declined`}
+                                </p>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="bg-white border border-border-hairline rounded-2xl p-6 space-y-4">
+                      <div>
+                        <h2 className="font-display text-xl font-bold text-forest-900">
+                          Assigned Deliveries ({deliveryAssignments.length})
+                        </h2>
+                        <p className="text-xs text-charcoal-500 mt-0.5">
+                          Real-time status from <code>deliveryAssignments</code>
+                        </p>
+                      </div>
+
+                      {deliveryAssignmentsLoadError ? (
+                        <div className="p-5 rounded-xl bg-red-50 border border-red-200 text-sm text-red-900 space-y-3">
+                          <div className="flex items-start gap-2.5">
+                            <AlertCircle className="w-5 h-5 text-red-700 shrink-0 mt-0.5" />
+                            <div className="space-y-1">
+                              <p className="font-bold">Failed to load assigned deliveries</p>
+                              <p className="text-xs text-red-800 break-all">
+                                Firestore denied or could not complete the read on <code>deliveryAssignments</code>: {deliveryAssignmentsLoadError}
+                              </p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setLiveSubKey((k) => k + 1)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-red-700 hover:bg-red-800 text-white text-xs font-semibold cursor-pointer"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            Retry Connection
+                          </button>
+                        </div>
+                      ) : deliveryAssignments.length === 0 ? (
+                        <p className="text-sm text-charcoal-500">No deliveries assigned to partners yet.</p>
+                      ) : (
+                        <div className="space-y-2.5">
+                          {deliveryAssignments.map((a) => (
+                            <div key={a.id} className="p-3.5 rounded-xl bg-canvas-50 border border-border-hairline flex flex-wrap justify-between items-center gap-3 text-xs">
+                              <div>
+                                <p className="font-semibold text-forest-900">
+                                  {a.partnerName} ({a.partnerPhone})
+                                </p>
+                                <p className="text-charcoal-600 mt-0.5">
+                                  Store: {a.storeName} · Request: <span className="font-mono">{a.requestId}</span> · Fee ₹{Number(a.deliveryFee || 0).toFixed(2)}
+                                </p>
+                              </div>
+                              <span className="inline-block px-2.5 py-0.5 rounded-md border border-border-hairline bg-white font-semibold text-leaf-700">
+                                {formatDeliveryStatusLabel(a.status)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="bg-white border border-border-hairline rounded-2xl p-6 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <h2 className="font-display text-xl font-bold text-forest-900">
+                            Delivery Partner Approvals
+                          </h2>
+                          <p className="text-xs text-charcoal-500 mt-0.5">
+                            Live Firestore updates · {metrics.pendingPartners} pending · {metrics.approvedPartners} approved · {partners.length} total registered
+                          </p>
+                        </div>
+                      </div>
+
+                      {partnerActionError && (
+                        <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 flex items-start gap-2.5 text-xs text-red-900">
+                          <AlertCircle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+                          <div className="space-y-0.5">
+                            <p className="font-semibold">Unable to update delivery partner status</p>
+                            <p className="break-all">{partnerActionError}</p>
                           </div>
                         </div>
-                      ))
-                    )}
+                      )}
+
+                      {deliveryPartnersLoadError ? (
+                        <div className="p-5 rounded-xl bg-red-50 border border-red-200 text-sm text-red-900 space-y-3">
+                          <div className="flex items-start gap-2.5">
+                            <AlertCircle className="w-5 h-5 text-red-700 shrink-0 mt-0.5" />
+                            <div className="space-y-1">
+                              <p className="font-bold">Failed to load delivery partner applications</p>
+                              <p className="text-xs text-red-800 break-all">
+                                Firestore denied or could not complete the read on <code>deliveryPartners</code>: {deliveryPartnersLoadError}
+                              </p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setLiveSubKey((k) => k + 1)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-red-700 hover:bg-red-800 text-white text-xs font-semibold cursor-pointer"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            Retry Connection
+                          </button>
+                        </div>
+                      ) : sortedPartners.length === 0 ? (
+                        <p className="text-sm text-charcoal-500">No delivery partner applications yet.</p>
+                      ) : (
+                        sortedPartners.map((dp) => {
+                          const rowId = dp.id || dp.userId;
+                          const isRowBusy = partnerActionId === rowId;
+                          const statusLabel =
+                            dp.verificationStatus === 'approved'
+                              ? 'Approved'
+                              : dp.verificationStatus === 'rejected'
+                                ? 'Rejected'
+                                : dp.verificationStatus === 'suspended'
+                                  ? 'Suspended'
+                                  : 'Pending Approval';
+                          const statusStyle =
+                            dp.verificationStatus === 'approved'
+                              ? 'bg-fresh-50 border-fresh-600/30 text-forest-900'
+                              : dp.verificationStatus === 'rejected' || dp.verificationStatus === 'suspended'
+                                ? 'bg-red-50 border-red-200 text-red-800'
+                                : 'bg-amber-50 border-amber-300 text-amber-900';
+
+                          return (
+                            <div key={rowId} className="p-4 rounded-xl bg-canvas-50 border border-border-hairline flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                              <div className="text-sm space-y-1 min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <p className="font-bold text-charcoal-900">{dp.fullName}</p>
+                                  <span className={`inline-block px-2.5 py-0.5 rounded-md border text-[11px] font-semibold ${statusStyle}`}>
+                                    {statusLabel}
+                                  </span>
+                                </div>
+                                <p className="text-xs text-charcoal-500">
+                                  {dp.vehicleType} · {dp.district}, {dp.state} · {dp.phone} · {dp.isAvailable === false ? 'Offline' : 'Available'}
+                                </p>
+                              </div>
+                              <div className="flex flex-wrap gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={isRowBusy || dp.verificationStatus === 'approved'}
+                                  onClick={() => void handlePartnerDecision(dp, 'approved')}
+                                  className="px-3 py-1.5 rounded-lg bg-fresh-600 hover:bg-forest-900 text-white text-xs font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                                >
+                                  {isRowBusy ? 'Saving...' : 'Approve'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isRowBusy || dp.verificationStatus === 'rejected'}
+                                  onClick={() => void handlePartnerDecision(dp, 'rejected')}
+                                  className="px-3 py-1.5 rounded-lg bg-red-700 hover:bg-red-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                                >
+                                  Reject
+                                </button>
+                                {dp.verificationStatus !== 'suspended' && (
+                                  <button
+                                    type="button"
+                                    disabled={isRowBusy}
+                                    onClick={() => void handlePartnerDecision(dp, 'suspended')}
+                                    className="px-3 py-1.5 rounded-lg border border-border-hairline bg-white hover:bg-canvas-100 text-charcoal-700 text-xs font-semibold cursor-pointer disabled:opacity-45"
+                                  >
+                                    Suspend
+                                  </button>
+                                )}
+                                {(dp.verificationStatus === 'rejected' || dp.verificationStatus === 'suspended') && (
+                                  <button
+                                    type="button"
+                                    disabled={isRowBusy}
+                                    onClick={() => void handlePartnerDecision(dp, 'pending')}
+                                    className="px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 text-xs font-semibold cursor-pointer disabled:opacity-45"
+                                  >
+                                    Move to Pending
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {tab === 'products' && (
                 <div className="bg-white border border-border-hairline rounded-2xl p-6 space-y-4">

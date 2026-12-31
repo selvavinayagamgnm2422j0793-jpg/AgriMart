@@ -1826,6 +1826,37 @@ export function subscribeUsersForAdmin(
   );
 }
 
+export function subscribeDeliveryPartnersForAdmin(
+  onData: (partners: Array<DeliveryPartner>) => void,
+  onError?: (error: Error) => void,
+  max = 200
+): Unsubscribe {
+  return onSnapshot(
+    query(collection(db, 'deliveryPartners'), limit(max)),
+    (snap) => {
+      const list = snap.docs
+        .map((d) => {
+          const data = d.data() as Omit<DeliveryPartner, 'id'>;
+          return {
+            id: d.id,
+            ...data,
+            userId: data.userId || d.id,
+          };
+        })
+        .sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+      onData(list);
+    },
+    (err) => {
+      const code =
+        err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : 'unknown';
+      console.error('Admin real-time deliveryPartners listener error:', { code, path: 'deliveryPartners' });
+      onError?.(new Error(formatFirestoreUserError(err, 'deliveryPartners')));
+    }
+  );
+}
+
 export async function adminSetFarmerVerification(
   farmer: FarmerProfile,
   status: VerificationStatus,
@@ -1904,19 +1935,32 @@ export async function adminSetDeliveryPartnerStatus(
   partner: DeliveryPartner,
   status: VerificationStatus
 ): Promise<void> {
+  const allowed: VerificationStatus[] = ['pending', 'approved', 'rejected', 'suspended'];
+  if (!allowed.includes(status)) {
+    throw new Error('Invalid delivery partner verification status.');
+  }
+  const currentUser = auth.currentUser;
+  if (!currentUser || !currentUser.emailVerified) {
+    throw new Error('Please sign in with your verified administrator account to update delivery partners.');
+  }
+  const targetId = partner.id || partner.userId;
   try {
-    await updateDoc(doc(db, 'deliveryPartners', partner.id), {
+    await updateDoc(doc(db, 'deliveryPartners', targetId), {
       verificationStatus: status,
       updatedAt: serverTimestamp(),
     });
-    await writeAuditLog(
-      `delivery_${status}`,
-      'deliveryPartners',
-      partner.id,
-      `Set delivery partner ${partner.fullName} to ${status}.`
-    );
+    try {
+      await writeAuditLog(
+        `delivery_${status}`,
+        'deliveryPartners',
+        targetId,
+        `Set delivery partner ${partner.fullName || targetId} to ${status}.`
+      );
+    } catch {
+      // Non-blocking: partner verification status update is already committed
+    }
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `deliveryPartners/${partner.id}`);
+    handleFirestoreError(err, OperationType.UPDATE, `deliveryPartners/${targetId}`);
   }
 }
 
