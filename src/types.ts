@@ -423,6 +423,18 @@ export interface DeliveryAssignment {
   updatedAt?: Timestamp | null;
 }
 
+export type DeliveryConfirmationStatus = 'awaiting_customer' | 'confirmed';
+
+export interface DeliveryConfirmation {
+  requestId: string;
+  orderId: string;
+  customerId: string;
+  partnerId: string;
+  status: DeliveryConfirmationStatus;
+  requestedAt?: Timestamp | null;
+  confirmedAt?: Timestamp | null;
+}
+
 export interface TrackingEvent {
   id: string;
   orderId: string;

@@ -28,6 +28,7 @@ import { getDistrictsForState, INDIAN_STATES } from '../constants/indiaLocations
 import { useAuth } from '../context/AuthContext';
 import { useMarketplace } from '../context/MarketplaceContext';
 import {
+  confirmDeliveryReceived,
   formatDeliveryStatusLabel,
   subscribeCustomerDeliveryRequests,
   subscribeCustomerOrders,
@@ -306,6 +307,22 @@ export function CustomerDashboard({ initialTab = 'orders', navigate }: CustomerD
       </main>
     );
   }
+
+  const handleConfirmReceived = async (req: DeliveryRequest) => {
+    try {
+      await confirmDeliveryReceived(req, firebaseUser.uid);
+      pushToast(
+        `Receipt confirmed for order ${req.sellerOrderNumber}. Thank you for shopping with AgriMart!`,
+        'success'
+      );
+    } catch (err) {
+      pushToast(
+        err instanceof Error ? err.message : 'Unable to confirm delivery receipt right now.',
+        'error'
+      );
+      throw err;
+    }
+  };
 
   const handleSaveProfile = async (e: FormEvent) => {
     e.preventDefault();
@@ -882,6 +899,8 @@ export function CustomerDashboard({ initialTab = 'orders', navigate }: CustomerD
                                     order={ord}
                                     request={req}
                                     events={evs.length > 0 ? evs : orderEvents}
+                                    currentUserId={firebaseUser.uid}
+                                    onConfirmReceived={handleConfirmReceived}
                                     deliveryFee={
                                       typeof req?.deliveryFee === 'number'
                                         ? req.deliveryFee
@@ -957,6 +976,8 @@ export function CustomerDashboard({ initialTab = 'orders', navigate }: CustomerD
                             order={ord}
                             request={orderRequests[0]}
                             events={orderEvents}
+                            currentUserId={firebaseUser.uid}
+                            onConfirmReceived={handleConfirmReceived}
                             deliveryFee={ord.shippingFee}
                           />
                         )

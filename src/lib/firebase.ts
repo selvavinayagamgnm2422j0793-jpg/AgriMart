@@ -99,6 +99,8 @@ export function formatFirestoreUserError(
     effectivePath.startsWith('deliveryRequests/') ||
     effectivePath === 'deliveryAssignments' ||
     effectivePath.startsWith('deliveryAssignments/') ||
+    effectivePath === 'deliveryConfirmations' ||
+    effectivePath.startsWith('deliveryConfirmations/') ||
     effectivePath === 'trackingEvents' ||
     effectivePath.startsWith('trackingEvents/') ||
     effectivePath === 'shipments' ||

@@ -1,12 +1,30 @@
-import { CheckCircle2, Clock, Lock, MapPin, Navigation, Phone, Truck, User } from 'lucide-react';
-import { formatDeliveryStatusLabel } from '../services/deliveryService';
-import type { DeliveryRequest, Order, TrackingEvent } from '../types';
+import { useEffect, useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  Clock,
+  Loader2,
+  Lock,
+  MapPin,
+  Navigation,
+  PackageCheck,
+  Phone,
+  Truck,
+  User,
+} from 'lucide-react';
+import { ConfirmDialog } from './ConfirmDialog';
+import {
+  formatDeliveryStatusLabel,
+  subscribeDeliveryConfirmation,
+} from '../services/deliveryService';
+import type { DeliveryConfirmation, DeliveryRequest, Order, TrackingEvent } from '../types';
 
 interface OrderTrackingTimelineProps {
   order: Order;
   request?: DeliveryRequest;
   events: TrackingEvent[];
   deliveryFee?: number;
+  currentUserId?: string;
+  onConfirmReceived?: (request: DeliveryRequest) => Promise<void>;
 }
 
 export interface TrackingStepDef {
@@ -41,6 +59,20 @@ export function getSixStepActiveIndex(
 ): number {
   const status = request?.status || order.deliveryStatus || 'pending';
   const eventSet = new Set(events.map((e) => e.status));
+
+  // Treat deliveryRequests.status as canonical whenever a deliveryRequest exists
+  if (request) {
+    if (request.status === 'delivered') return 5;
+    if (request.status === 'out_for_delivery') return 4;
+    if (request.status === 'picked_up') return 3;
+    if (
+      request.status === 'accepted' ||
+      request.status === 'pickup_confirmed' ||
+      Boolean(request.assignedPartnerId)
+    ) {
+      return 2;
+    }
+  }
 
   if (status === 'delivered' || order.orderStatus === 'Delivered' || eventSet.has('delivered')) {
     return 5;
@@ -77,6 +109,28 @@ export function getSixStepActiveIndex(
   return 0;
 }
 
+export function canShowConfirmReceivedButton(params: {
+  currentUserId?: string;
+  orderCustomerId: string;
+  request?: DeliveryRequest;
+  confirmation: DeliveryConfirmation | null;
+  hasHandler: boolean;
+}): boolean {
+  const { currentUserId, orderCustomerId, request, confirmation, hasHandler } = params;
+  if (!hasHandler || !currentUserId || !request || !confirmation) return false;
+  if (currentUserId !== orderCustomerId) return false;
+  if (request.customerId !== currentUserId) return false;
+  if (request.status !== 'out_for_delivery') return false;
+  if (!request.assignedPartnerId) return false;
+  return (
+    confirmation.status === 'awaiting_customer' &&
+    confirmation.requestId === request.id &&
+    confirmation.orderId === request.orderId &&
+    confirmation.customerId === currentUserId &&
+    confirmation.partnerId === request.assignedPartnerId
+  );
+}
+
 function formatEventTime(ts?: { seconds: number } | null): string {
   if (!ts?.seconds) return '';
   return new Date(ts.seconds * 1000).toLocaleString('en-IN', {
@@ -92,11 +146,44 @@ export function OrderTrackingTimeline({
   request,
   events,
   deliveryFee,
+  currentUserId,
+  onConfirmReceived,
 }: OrderTrackingTimelineProps) {
+  const [confirmation, setConfirmation] = useState<DeliveryConfirmation | null>(null);
+  const [confirmationError, setConfirmationError] = useState('');
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const confirmingRef = useRef(false);
+
+  const canObserveConfirmation = Boolean(
+    request?.id && currentUserId && currentUserId === order.customerId
+  );
+
+  useEffect(() => {
+    if (!canObserveConfirmation || !request?.id) {
+      setConfirmation(null);
+      setConfirmationError('');
+      return;
+    }
+    setConfirmationError('');
+    const unsub = subscribeDeliveryConfirmation(
+      request.id,
+      (data) => {
+        setConfirmation(data);
+        setConfirmationError('');
+      },
+      (err) => {
+        setConfirmationError(err.message);
+      }
+    );
+    return () => unsub();
+  }, [canObserveConfirmation, request?.id]);
+
   const partnerName = request?.assignedPartnerName || order.assignedPartnerName;
   const partnerPhone = request?.assignedPartnerPhone || order.assignedPartnerPhone;
   const currentStatus = request?.status || order.deliveryStatus || 'pending';
-  const isCancelled = currentStatus === 'cancelled' || order.orderStatus === 'Cancelled';
+  const isCancelled =
+    currentStatus === 'cancelled' || (!request && order.orderStatus === 'Cancelled');
   const estimatedDate = request?.estimatedDeliveryDate || order.estimatedDeliveryDate;
   const liveLocation = request?.liveLocation;
   const resolvedFee =
@@ -105,6 +192,32 @@ export function OrderTrackingTimeline({
       : typeof request?.deliveryFee === 'number'
         ? request.deliveryFee
         : undefined;
+
+  const showConfirmReceived = canShowConfirmReceivedButton({
+    currentUserId,
+    orderCustomerId: order.customerId,
+    request,
+    confirmation,
+    hasHandler: Boolean(onConfirmReceived),
+  });
+  const isReceiptConfirmed =
+    currentStatus === 'delivered' && confirmation?.status === 'confirmed';
+
+  const handleConfirmClick = async () => {
+    if (!request || !onConfirmReceived || confirmingRef.current || !showConfirmReceived) return;
+    confirmingRef.current = true;
+    setConfirming(true);
+    try {
+      await onConfirmReceived(request);
+      setDialogOpen(false);
+    } catch {
+      // Caller surfaces the user-facing error toast
+      setDialogOpen(false);
+    } finally {
+      confirmingRef.current = false;
+      setConfirming(false);
+    }
+  };
 
   const steps = buildSixTrackingSteps(order);
   const activeStepIndex = isCancelled ? -1 : getSixStepActiveIndex(order, request, events);
@@ -140,6 +253,56 @@ export function OrderTrackingTimeline({
           )}
         </div>
       </div>
+
+      {/* Customer Delivery Confirmation Action (shown only when partner requested confirmation) */}
+      {showConfirmReceived && request && (
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-leaf-500/50 rounded-xl px-4 py-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <PackageCheck className="w-5 h-5 text-leaf-700 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-forest-900">
+                Your delivery partner requested receipt confirmation
+              </p>
+              <p className="text-[11px] text-charcoal-600 mt-0.5">
+                Confirm only after you have physically received all products in this order.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={confirming}
+            onClick={() => setDialogOpen(true)}
+            className="btn-press inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-forest-900 hover:bg-forest-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed shrink-0"
+          >
+            {confirming ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <PackageCheck className="w-3.5 h-3.5" />
+            )}
+            Confirm Received
+          </button>
+        </div>
+      )}
+
+      {isReceiptConfirmed && (
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-leaf-500/40 rounded-lg px-3.5 py-2 text-xs text-forest-900">
+          <span className="inline-flex items-center gap-1.5 font-semibold">
+            <CheckCircle2 className="w-4 h-4 text-leaf-700" />
+            Receipt Confirmed
+          </span>
+          {confirmation?.confirmedAt && (
+            <span className="text-[11px] text-charcoal-500 tabular-nums">
+              {formatEventTime(confirmation.confirmedAt)}
+            </span>
+          )}
+        </div>
+      )}
+
+      {confirmationError && (
+        <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+          {confirmationError}
+        </p>
+      )}
 
       {/* Assigned Partner Details (view-only) */}
       {partnerName ? (
@@ -267,6 +430,21 @@ export function OrderTrackingTimeline({
           </ul>
         </div>
       )}
+
+      <ConfirmDialog
+        open={dialogOpen && showConfirmReceived}
+        title="Confirm Physical Receipt"
+        description={`Please confirm that you have physically received all products for order ${request?.sellerOrderNumber || order.orderNumber}. This will permanently mark the delivery as completed and cannot be undone.`}
+        confirmLabel="Yes, I Received It"
+        cancelLabel="Cancel"
+        busy={confirming}
+        onConfirm={() => {
+          void handleConfirmClick();
+        }}
+        onCancel={() => {
+          if (!confirming) setDialogOpen(false);
+        }}
+      />
     </div>
   );
 }

@@ -1236,6 +1236,296 @@ service cloud.firestore {
       allow delete: if isValidId(partnerId) && isAdmin();
     }
 
+    // ------------------------------------------------------------------
+    // Assigned delivery progress: validate changed fields, not unrelated
+    // legacy document fields. A partner must be verified, active, approved,
+    // and already assigned. No user role change is necessary.
+    // ------------------------------------------------------------------
+    function isDeliveryProgressActor() {
+      // Missing user/partner docs or fields fail closed. Use one get each
+      // instead of repeating exists/get and active-user checks in a batch.
+      return isVerified() &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active' &&
+        get(/databases/$(database)/documents/deliveryPartners/$(request.auth.uid)).data.verificationStatus == 'approved';
+    }
+
+    function isDeliveryProgressStep(fromStatus, toStatus) {
+      return (fromStatus == 'accepted' && toStatus == 'pickup_confirmed') ||
+        (fromStatus == 'pickup_confirmed' && toStatus == 'picked_up') ||
+        (fromStatus == 'picked_up' && toStatus == 'out_for_delivery');
+    }
+
+    // Required order identity remains immutable. Optional legacy assignment
+    // identifiers may be absent; when present, they must match the request.
+    function deliveryProgressAssignmentMatches(requestId, req, assignment) {
+      return assignment.partnerId == req.assignedPartnerId &&
+        assignment.get('requestId', requestId) == requestId &&
+        assignment.get('orderId', req.orderId) == req.orderId &&
+        assignment.get('sellerOrderId', req.sellerOrderId) == req.sellerOrderId &&
+        assignment.get('customerId', req.customerId) == req.customerId &&
+        assignment.get('sellerId', req.sellerId) == req.sellerId &&
+        assignment.get('deliveryFee', req.deliveryFee) == req.deliveryFee &&
+        assignment.status == req.status &&
+        assignment.updatedAt == request.time;
+    }
+
+    function deliveryProgressAssignmentAfterMatches(requestId, req) {
+      return deliveryProgressAssignmentMatches(
+        requestId, req,
+        getAfter(/databases/$(database)/documents/deliveryAssignments/$(requestId)).data
+      );
+    }
+
+    function canUpdateAssignedDeliveryProgress(requestId) {
+      let before = existing();
+      let after = incoming();
+      let changed = after.diff(before).affectedKeys();
+      return isSignedIn() &&
+        before.assignedPartnerId == request.auth.uid &&
+        after.assignedPartnerId == before.assignedPartnerId &&
+        after.updatedAt == request.time &&
+        changed.hasOnly(['status', 'liveLocation', 'updatedAt']) &&
+        // Validate location only if changed; unrelated historical fields
+        // cannot prevent a valid status-only update.
+        (!changed.hasAny(['liveLocation']) ||
+          (('liveLocation' in after) &&
+            (after.liveLocation == null || isValidGeoPointMap(after.liveLocation)))) &&
+        isDeliveryProgressActor() &&
+        (
+          // GPS updates do not need a second assignment write.
+          (after.status == before.status &&
+            before.status in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery']) ||
+          // Request and assignment must advance together, atomically.
+          (isDeliveryProgressStep(before.status, after.status) &&
+            isValidId(after.orderId) &&
+            isValidId(after.sellerOrderId) &&
+            isValidId(after.customerId) &&
+            isValidId(after.sellerId) &&
+            deliveryProgressAssignmentAfterMatches(requestId, after))
+        );
+    }
+
+    function canUpdateAssignedDeliveryAssignment(assignmentId) {
+      let before = existing();
+      let after = incoming();
+      let changed = after.diff(before).affectedKeys();
+      return isSignedIn() &&
+        before.partnerId == request.auth.uid &&
+        after.partnerId == before.partnerId &&
+        after.updatedAt == request.time &&
+        changed.hasOnly(['status', 'updatedAt']) &&
+        isDeliveryProgressStep(before.status, after.status) &&
+        isDeliveryProgressActor() &&
+        deliveryProgressAssignmentMatches(
+          assignmentId,
+          getAfter(/databases/$(database)/documents/deliveryRequests/$(assignmentId)).data,
+          after
+        );
+    }
+
+    function deliveryProgressEventMatchesRequest(event, before, after) {
+      return before.assignedPartnerId == request.auth.uid &&
+        after.assignedPartnerId == request.auth.uid &&
+        after.orderId == event.orderId &&
+        after.sellerOrderId == event.sellerOrderId &&
+        after.customerId == event.customerId &&
+        after.sellerId == event.sellerId &&
+        after.status == event.status &&
+        after.updatedAt == request.time &&
+        isDeliveryProgressStep(before.status, after.status);
+    }
+
+    function canCreateDeliveryProgressEvent(event) {
+      return isSignedIn() &&
+        event.assignedPartnerId == request.auth.uid &&
+        event.status in ['pickup_confirmed', 'picked_up', 'out_for_delivery'] &&
+        isDeliveryProgressActor() &&
+        deliveryProgressEventMatchesRequest(
+          event,
+          get(/databases/$(database)/documents/deliveryRequests/$(event.requestId)).data,
+          getAfter(/databases/$(database)/documents/deliveryRequests/$(event.requestId)).data
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Customer Delivery Confirmation (deliveryConfirmations/{requestId})
+    // Free, atomic 4-document handshake enforced via getAfter():
+    //   1. deliveryConfirmations/{requestId} -> confirmed
+    //   2. deliveryRequests/{requestId}      -> delivered
+    //   3. deliveryAssignments/{requestId}   -> delivered
+    //   4. trackingEvents/trk_{requestId}_delivered -> delivered (immutable)
+    // Partners can request confirmation when out_for_delivery, but cannot
+    // directly mark a delivery as delivered without customer confirmation.
+    // ------------------------------------------------------------------
+    function isActiveVerifiedCustomer() {
+      return isVerified() &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active';
+    }
+
+    function isValidDeliveryConfirmation(d) {
+      return d.keys().hasAll([
+          'requestId', 'orderId', 'customerId', 'partnerId',
+          'status', 'requestedAt', 'confirmedAt'
+        ]) &&
+        d.keys().hasOnly([
+          'requestId', 'orderId', 'customerId', 'partnerId',
+          'status', 'requestedAt', 'confirmedAt'
+        ]) &&
+        isValidId(d.requestId) &&
+        isValidId(d.orderId) &&
+        isValidId(d.customerId) &&
+        isValidId(d.partnerId) &&
+        d.status in ['awaiting_customer', 'confirmed'] &&
+        d.requestedAt is timestamp &&
+        (
+          (d.status == 'awaiting_customer' && d.confirmedAt == null) ||
+          (d.status == 'confirmed' && d.confirmedAt is timestamp)
+        );
+    }
+
+    function canRequestDeliveryConfirmation(requestId) {
+      let d = incoming();
+      let req = get(/databases/$(database)/documents/deliveryRequests/$(requestId)).data;
+      return isValidDeliveryConfirmation(d) &&
+        d.requestId == requestId &&
+        d.partnerId == request.auth.uid &&
+        d.status == 'awaiting_customer' &&
+        d.requestedAt == request.time &&
+        d.confirmedAt == null &&
+        isDeliveryProgressActor() &&
+        req.assignedPartnerId == request.auth.uid &&
+        req.status == 'out_for_delivery' &&
+        req.orderId == d.orderId &&
+        req.customerId == d.customerId;
+    }
+
+    function canConfirmDeliveryReceipt(requestId) {
+      let before = existing();
+      let after = incoming();
+      let changed = after.diff(before).affectedKeys();
+      let deliveredEventId = 'trk_' + requestId + '_delivered';
+      let reqBefore = get(/databases/$(database)/documents/deliveryRequests/$(requestId)).data;
+      let reqAfter = getAfter(/databases/$(database)/documents/deliveryRequests/$(requestId)).data;
+      let assignAfter = getAfter(/databases/$(database)/documents/deliveryAssignments/$(requestId)).data;
+      let eventAfter = getAfter(/databases/$(database)/documents/trackingEvents/$(deliveredEventId)).data;
+      return before.status == 'awaiting_customer' &&
+        before.customerId == request.auth.uid &&
+        isValidDeliveryConfirmation(after) &&
+        after.status == 'confirmed' &&
+        after.requestId == requestId &&
+        after.requestId == before.requestId &&
+        after.orderId == before.orderId &&
+        after.customerId == request.auth.uid &&
+        after.customerId == before.customerId &&
+        after.partnerId == before.partnerId &&
+        after.requestedAt == before.requestedAt &&
+        after.confirmedAt == request.time &&
+        changed.hasOnly(['status', 'confirmedAt']) &&
+        isActiveVerifiedCustomer() &&
+        reqBefore.customerId == request.auth.uid &&
+        reqBefore.assignedPartnerId == before.partnerId &&
+        reqBefore.status == 'out_for_delivery' &&
+        reqAfter.customerId == request.auth.uid &&
+        reqAfter.assignedPartnerId == before.partnerId &&
+        reqAfter.status == 'delivered' &&
+        reqAfter.updatedAt == request.time &&
+        assignAfter.customerId == request.auth.uid &&
+        assignAfter.partnerId == before.partnerId &&
+        assignAfter.status == 'delivered' &&
+        assignAfter.completedAt == request.time &&
+        assignAfter.updatedAt == request.time &&
+        isValidId(deliveredEventId) &&
+        eventAfter.requestId == requestId &&
+        eventAfter.orderId == before.orderId &&
+        eventAfter.customerId == request.auth.uid &&
+        eventAfter.assignedPartnerId == before.partnerId &&
+        eventAfter.status == 'delivered' &&
+        eventAfter.updatedBy == request.auth.uid &&
+        eventAfter.timestamp == request.time;
+    }
+
+    function canCustomerConfirmDeliveryRequest(requestId) {
+      let before = existing();
+      let after = incoming();
+      let changed = after.diff(before).affectedKeys();
+      let confBefore = get(/databases/$(database)/documents/deliveryConfirmations/$(requestId)).data;
+      let confAfter = getAfter(/databases/$(database)/documents/deliveryConfirmations/$(requestId)).data;
+      let assignAfter = getAfter(/databases/$(database)/documents/deliveryAssignments/$(requestId)).data;
+      return isActiveVerifiedCustomer() &&
+        before.customerId == request.auth.uid &&
+        after.customerId == before.customerId &&
+        before.assignedPartnerId is string &&
+        after.assignedPartnerId == before.assignedPartnerId &&
+        before.status == 'out_for_delivery' &&
+        after.status == 'delivered' &&
+        after.updatedAt == request.time &&
+        changed.hasOnly(['status', 'updatedAt']) &&
+        confBefore.requestId == requestId &&
+        confBefore.customerId == request.auth.uid &&
+        confBefore.partnerId == before.assignedPartnerId &&
+        confBefore.orderId == before.orderId &&
+        confBefore.status == 'awaiting_customer' &&
+        confAfter.status == 'confirmed' &&
+        confAfter.confirmedAt == request.time &&
+        assignAfter.partnerId == before.assignedPartnerId &&
+        assignAfter.status == 'delivered' &&
+        assignAfter.completedAt == request.time &&
+        assignAfter.updatedAt == request.time;
+    }
+
+    function canCustomerConfirmDeliveryAssignment(assignmentId) {
+      let before = existing();
+      let after = incoming();
+      let changed = after.diff(before).affectedKeys();
+      let confBefore = get(/databases/$(database)/documents/deliveryConfirmations/$(assignmentId)).data;
+      let confAfter = getAfter(/databases/$(database)/documents/deliveryConfirmations/$(assignmentId)).data;
+      let reqAfter = getAfter(/databases/$(database)/documents/deliveryRequests/$(assignmentId)).data;
+      return isActiveVerifiedCustomer() &&
+        before.customerId == request.auth.uid &&
+        after.customerId == before.customerId &&
+        after.partnerId == before.partnerId &&
+        before.status == 'out_for_delivery' &&
+        after.status == 'delivered' &&
+        after.completedAt == request.time &&
+        after.updatedAt == request.time &&
+        changed.hasOnly(['status', 'completedAt', 'updatedAt']) &&
+        confBefore.requestId == assignmentId &&
+        confBefore.customerId == request.auth.uid &&
+        confBefore.partnerId == before.partnerId &&
+        confBefore.status == 'awaiting_customer' &&
+        confAfter.status == 'confirmed' &&
+        confAfter.confirmedAt == request.time &&
+        reqAfter.customerId == request.auth.uid &&
+        reqAfter.assignedPartnerId == before.partnerId &&
+        reqAfter.status == 'delivered' &&
+        reqAfter.updatedAt == request.time;
+    }
+
+    function canCustomerCreateDeliveredEvent(eventId, event) {
+      let confBefore = get(/databases/$(database)/documents/deliveryConfirmations/$(event.requestId)).data;
+      let confAfter = getAfter(/databases/$(database)/documents/deliveryConfirmations/$(event.requestId)).data;
+      let reqAfter = getAfter(/databases/$(database)/documents/deliveryRequests/$(event.requestId)).data;
+      return isActiveVerifiedCustomer() &&
+        eventId == 'trk_' + event.requestId + '_delivered' &&
+        event.customerId == request.auth.uid &&
+        event.assignedPartnerId is string &&
+        event.status == 'delivered' &&
+        confBefore.requestId == event.requestId &&
+        confBefore.customerId == request.auth.uid &&
+        confBefore.partnerId == event.assignedPartnerId &&
+        confBefore.orderId == event.orderId &&
+        confBefore.status == 'awaiting_customer' &&
+        confAfter.status == 'confirmed' &&
+        confAfter.confirmedAt == request.time &&
+        reqAfter.customerId == request.auth.uid &&
+        reqAfter.assignedPartnerId == event.assignedPartnerId &&
+        reqAfter.orderId == event.orderId &&
+        reqAfter.sellerOrderId == event.sellerOrderId &&
+        reqAfter.sellerId == event.sellerId &&
+        reqAfter.status == 'delivered' &&
+        reqAfter.updatedAt == request.time;
+    }
+
     match /deliveryRequests/{requestId} {
       allow get: if isValidId(requestId) && (
         isAdmin() ||
@@ -1260,6 +1550,8 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         existsAfter(/databases/$(database)/documents/orders/$(incoming().orderId));
       allow update: if isValidId(requestId) && (
+        (isSignedIn() && existing().customerId == request.auth.uid && canCustomerConfirmDeliveryRequest(requestId)) ||
+        canUpdateAssignedDeliveryProgress(requestId) ||
         (
           isAdmin() &&
           (!('assignedPartnerId' in incoming()) || incoming().assignedPartnerId == null || isValidId(incoming().assignedPartnerId)) &&
@@ -1292,23 +1584,6 @@ service cloud.firestore {
               incoming().assignedPartnerId == null &&
               incoming().updatedAt == request.time &&
               incoming().diff(existing()).affectedKeys().hasOnly(['rejectedBy', 'updatedAt'])
-            ) ||
-            (
-              isApprovedDeliveryPartner() && isActiveUser() &&
-              existing().assignedPartnerId == request.auth.uid &&
-              incoming().assignedPartnerId == existing().assignedPartnerId &&
-              incoming().orderId == existing().orderId &&
-              incoming().customerId == existing().customerId &&
-              incoming().deliveryFee == existing().deliveryFee &&
-              incoming().updatedAt == request.time &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'liveLocation', 'updatedAt']) &&
-              (
-                incoming().status == existing().status ||
-                (existing().status == 'accepted' && incoming().status == 'pickup_confirmed') ||
-                (existing().status == 'pickup_confirmed' && incoming().status == 'picked_up') ||
-                (existing().status == 'picked_up' && incoming().status == 'out_for_delivery') ||
-                (existing().status == 'out_for_delivery' && incoming().status == 'delivered')
-              )
             )
           )
         )
@@ -1337,6 +1612,8 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         getAfter(/databases/$(database)/documents/deliveryRequests/$(assignmentId)).data.assignedPartnerId == request.auth.uid;
       allow update: if isValidId(assignmentId) && (
+        (isSignedIn() && existing().customerId == request.auth.uid && canCustomerConfirmDeliveryAssignment(assignmentId)) ||
+        canUpdateAssignedDeliveryAssignment(assignmentId) ||
         (
           isAdmin() &&
           incoming().status in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered', 'cancelled'] &&
@@ -1355,12 +1632,38 @@ service cloud.firestore {
               incoming().acceptedAt == existing().acceptedAt &&
               incoming().updatedAt == request.time &&
               incoming().diff(existing()).affectedKeys().hasOnly(['status', 'completedAt', 'updatedAt']) &&
-              incoming().status in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered']
+              incoming().status == 'accepted' &&
+              existing().status in ['accepted', 'partner_assigned'] &&
+              !incoming().diff(existing()).affectedKeys().hasAny(['completedAt'])
             )
           )
         )
       );
       allow delete: if isValidId(assignmentId) && isAdmin();
+    }
+
+    match /deliveryConfirmations/{requestId} {
+      allow get: if isValidId(requestId) && isSignedIn() && (
+        (resource != null && (
+          isOwner(existing().customerId) ||
+          isOwner(existing().partnerId)
+        )) ||
+        isAdmin() ||
+        (resource == null &&
+          exists(/databases/$(database)/documents/deliveryRequests/$(requestId)) &&
+          (
+            get(/databases/$(database)/documents/deliveryRequests/$(requestId)).data.customerId == request.auth.uid ||
+            get(/databases/$(database)/documents/deliveryRequests/$(requestId)).data.assignedPartnerId == request.auth.uid
+          ))
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        existing().customerId == request.auth.uid ||
+        existing().partnerId == request.auth.uid
+      );
+      allow create: if isValidId(requestId) && isSignedIn() && canRequestDeliveryConfirmation(requestId);
+      allow update: if isValidId(requestId) && isSignedIn() && canConfirmDeliveryReceipt(requestId);
+      allow delete: if isValidId(requestId) && false;
     }
 
     match /trackingEvents/{eventId} {
@@ -1378,13 +1681,17 @@ service cloud.firestore {
         ('assignedPartnerId' in existing() && existing().assignedPartnerId == request.auth.uid) ||
         existing().updatedBy == request.auth.uid
       );
-      allow create: if isValidId(eventId) && isActiveUser() && isValidTrackingEvent(incoming()) &&
+      allow create: if isValidId(eventId) && isSignedIn() && isValidTrackingEvent(incoming()) &&
         incoming().updatedBy == request.auth.uid &&
         incoming().timestamp == request.time &&
         (
-          isAdmin() ||
-          (incoming().customerId == request.auth.uid && incoming().status in ['order_placed', 'payment_confirmed']) ||
-          (isApprovedDeliveryPartner() && incoming().assignedPartnerId == request.auth.uid && incoming().status in ['accepted', 'pickup_confirmed', 'picked_up', 'out_for_delivery', 'delivered'])
+          canCreateDeliveryProgressEvent(incoming()) ||
+          (incoming().customerId == request.auth.uid && incoming().status == 'delivered' && canCustomerCreateDeliveredEvent(eventId, incoming())) ||
+          (isActiveUser() && (
+            isAdmin() ||
+            (incoming().customerId == request.auth.uid && incoming().status in ['order_placed', 'payment_confirmed']) ||
+            (isApprovedDeliveryPartner() && incoming().assignedPartnerId == request.auth.uid && incoming().status == 'accepted')
+          ))
         );
       allow update: if isValidId(eventId) && false;
       allow delete: if isValidId(eventId) && false;

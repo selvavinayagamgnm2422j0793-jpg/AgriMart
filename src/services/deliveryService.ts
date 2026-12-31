@@ -12,10 +12,11 @@ import {
   where,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { db, formatFirestoreUserError, handleFirestoreError, OperationType } from '../lib/firebase';
+import { auth, db, formatFirestoreUserError, handleFirestoreError, OperationType } from '../lib/firebase';
 import { createNotification, makeSafeId } from './marketplaceService';
 import type {
   DeliveryAssignment,
+  DeliveryConfirmation,
   DeliveryPartner,
   DeliveryRequest,
   DeliveryRequestStatus,
@@ -35,8 +36,11 @@ export const DELIVERY_WORKFLOW_NEXT: Partial<Record<DeliveryRequestStatus, Deliv
   accepted: 'pickup_confirmed',
   pickup_confirmed: 'picked_up',
   picked_up: 'out_for_delivery',
-  out_for_delivery: 'delivered',
 };
+
+export function getDeliveredConfirmationEventId(requestId: string): string {
+  return `trk_${requestId}_delivered`;
+}
 
 export const DELIVERY_STATUS_LABELS: Record<DeliveryRequestStatus, string> = {
   pending: 'Awaiting Partner',
@@ -299,6 +303,32 @@ export function subscribeAllDeliveryAssignmentsForAdmin(
   );
 }
 
+/**
+ * Observes `deliveryConfirmations/{requestId}` in real time.
+ * Emits `null` when the partner has not requested customer confirmation yet.
+ */
+export function subscribeDeliveryConfirmation(
+  requestId: string,
+  onData: (confirmation: DeliveryConfirmation | null) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'deliveryConfirmations', requestId),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      onData(snap.data() as DeliveryConfirmation);
+    },
+    (err) => {
+      if (onError) {
+        onError(new Error(formatFirestoreUserError(err, `deliveryConfirmations/${requestId}`)));
+      }
+    }
+  );
+}
+
 // ------------------------------------------------------------------
 // Delivery Partner Availability & Status Mutations (Atomic Transactions)
 // ------------------------------------------------------------------
@@ -512,7 +542,8 @@ export async function rejectDeliveryRequest(
 
 /**
  * Advances an assigned delivery strictly through:
- * accepted -> pickup_confirmed -> picked_up -> out_for_delivery -> delivered
+ * accepted -> pickup_confirmed -> picked_up -> out_for_delivery
+ * Final transition to `delivered` requires customer confirmation via `confirmDeliveryReceived`.
  */
 export async function advanceDeliveryStatus(
   request: DeliveryRequest,
@@ -526,6 +557,11 @@ export async function advanceDeliveryStatus(
 ): Promise<void> {
   if (request.assignedPartnerId !== partner.userId) {
     throw new Error('Only the assigned delivery partner can update this delivery.');
+  }
+  if (nextStatus === 'delivered') {
+    throw new Error(
+      'Direct delivery completion is disabled. Request customer delivery confirmation and let the customer confirm receipt.'
+    );
   }
   const expectedNext = DELIVERY_WORKFLOW_NEXT[request.status];
   if (expectedNext !== nextStatus) {
@@ -584,9 +620,6 @@ export async function advanceDeliveryStatus(
           status: nextStatus,
           updatedAt: serverTimestamp(),
         };
-        if (nextStatus === 'delivered') {
-          assignPatch.completedAt = serverTimestamp();
-        }
         tx.update(assignRef, assignPatch);
       }
 
@@ -662,6 +695,197 @@ export async function advanceDeliveryStatus(
       throw err;
     }
     handleFirestoreError(err, OperationType.UPDATE, `deliveryRequests/${request.id}`);
+  }
+}
+
+/**
+ * Called by an approved, assigned delivery partner when the delivery is
+ * `out_for_delivery` to ask the customer to confirm physical receipt.
+ * Creates `deliveryConfirmations/{requestId}` with `status: 'awaiting_customer'`.
+ */
+export async function requestCustomerDeliveryConfirmation(
+  request: DeliveryRequest,
+  partner: DeliveryPartner
+): Promise<void> {
+  if (partner.verificationStatus !== 'approved') {
+    throw new Error('Only approved delivery partners can request delivery confirmation.');
+  }
+  if (request.assignedPartnerId !== partner.userId) {
+    throw new Error('Only the assigned delivery partner can request confirmation for this order.');
+  }
+  if (request.status !== 'out_for_delivery') {
+    throw new Error('Delivery confirmation can only be requested when the order is out for delivery.');
+  }
+
+  const confRef = doc(db, 'deliveryConfirmations', request.id);
+  const reqRef = doc(db, 'deliveryRequests', request.id);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const [reqSnap, confSnap] = await Promise.all([tx.get(reqRef), tx.get(confRef)]);
+      if (!reqSnap.exists()) {
+        throw new Error('Delivery request not found.');
+      }
+      const liveReq = reqSnap.data() as DeliveryRequest;
+      if (liveReq.assignedPartnerId !== partner.userId) {
+        throw new Error('You are no longer assigned to this delivery.');
+      }
+      if (liveReq.status !== 'out_for_delivery') {
+        throw new Error('Confirmation can only be requested while the order is out for delivery.');
+      }
+      if (confSnap.exists()) {
+        const existingConf = confSnap.data() as DeliveryConfirmation;
+        if (existingConf.status === 'confirmed') {
+          throw new Error('Customer has already confirmed receipt of this delivery.');
+        }
+        throw new Error('Customer delivery confirmation has already been requested.');
+      }
+
+      tx.set(confRef, {
+        requestId: request.id,
+        orderId: liveReq.orderId,
+        customerId: liveReq.customerId,
+        partnerId: partner.userId,
+        status: 'awaiting_customer',
+        requestedAt: serverTimestamp(),
+        confirmedAt: null,
+      });
+    });
+  } catch (err) {
+    if (err instanceof Error && !err.message.toLowerCase().includes('permission')) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.CREATE, `deliveryConfirmations/${request.id}`);
+  }
+}
+
+/**
+ * Atomic 4-document customer receipt confirmation transaction enforced by
+ * `getAfter()` in `firestore.rules`. Never modifies orders, sellerOrders,
+ * payments, products, or user documents.
+ */
+export async function confirmDeliveryReceived(
+  request: DeliveryRequest,
+  customerId: string
+): Promise<void> {
+  if (!request?.id) {
+    throw new Error('Invalid delivery request.');
+  }
+  const currentUser = auth.currentUser;
+  if (!currentUser || currentUser.uid !== customerId) {
+    throw new Error('Please sign in with the customer account that placed this order.');
+  }
+  if (request.customerId !== customerId) {
+    throw new Error('Only the customer who placed this order can confirm receipt.');
+  }
+
+  // Ensure the email_verified claim is fresh before entering the rules-enforced transaction.
+  if (currentUser.emailVerified) {
+    const tokenResult = await currentUser.getIdTokenResult();
+    if (!tokenResult.claims.email_verified) {
+      await currentUser.getIdToken(true);
+    }
+  } else {
+    throw new Error('Please verify your email address before confirming delivery receipt.');
+  }
+
+  const confRef = doc(db, 'deliveryConfirmations', request.id);
+  const reqRef = doc(db, 'deliveryRequests', request.id);
+  const assignRef = doc(db, 'deliveryAssignments', request.id);
+  const eventId = getDeliveredConfirmationEventId(request.id);
+  const eventRef = doc(db, 'trackingEvents', eventId);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const [confSnap, reqSnap, assignSnap, eventSnap] = await Promise.all([
+        tx.get(confRef),
+        tx.get(reqRef),
+        tx.get(assignRef),
+        tx.get(eventRef),
+      ]);
+
+      if (!confSnap.exists()) {
+        throw new Error('The delivery partner has not requested delivery confirmation yet.');
+      }
+      const conf = confSnap.data() as DeliveryConfirmation;
+      if (conf.status === 'confirmed') {
+        throw new Error('Delivery receipt has already been confirmed.');
+      }
+      if (conf.status !== 'awaiting_customer') {
+        throw new Error('This delivery is not currently awaiting customer confirmation.');
+      }
+      if (conf.customerId !== customerId || conf.requestId !== request.id) {
+        throw new Error('You are not authorized to confirm this delivery.');
+      }
+
+      if (!reqSnap.exists()) {
+        throw new Error('Delivery request record could not be found.');
+      }
+      const liveReq = reqSnap.data() as DeliveryRequest;
+      if (liveReq.customerId !== customerId) {
+        throw new Error('Only the customer who placed this order can confirm receipt.');
+      }
+      if (liveReq.status !== 'out_for_delivery') {
+        throw new Error('Delivery receipt can only be confirmed when the order is out for delivery.');
+      }
+      if (!liveReq.assignedPartnerId || liveReq.assignedPartnerId !== conf.partnerId) {
+        throw new Error('Assigned delivery partner mismatch. Please refresh and try again.');
+      }
+      if (liveReq.orderId !== conf.orderId) {
+        throw new Error('Order mismatch on delivery confirmation. Please refresh and try again.');
+      }
+
+      if (!assignSnap.exists()) {
+        throw new Error('Delivery assignment record could not be found.');
+      }
+      const liveAssign = assignSnap.data() as DeliveryAssignment;
+      if (
+        liveAssign.customerId !== customerId ||
+        liveAssign.partnerId !== conf.partnerId ||
+        liveAssign.status !== 'out_for_delivery'
+      ) {
+        throw new Error('Delivery assignment is not ready for customer confirmation.');
+      }
+
+      if (eventSnap.exists()) {
+        throw new Error('Delivery receipt has already been recorded.');
+      }
+
+      tx.update(confRef, {
+        status: 'confirmed',
+        confirmedAt: serverTimestamp(),
+      });
+
+      tx.update(reqRef, {
+        status: 'delivered',
+        updatedAt: serverTimestamp(),
+      });
+
+      tx.update(assignRef, {
+        status: 'delivered',
+        completedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      tx.set(eventRef, {
+        orderId: liveReq.orderId,
+        sellerOrderId: liveReq.sellerOrderId,
+        requestId: request.id,
+        customerId,
+        sellerId: liveReq.sellerId,
+        assignedPartnerId: conf.partnerId,
+        status: 'delivered' as TrackingEventStatus,
+        note: 'Customer confirmed physical receipt of the order.',
+        updatedBy: customerId,
+        location: null,
+        timestamp: serverTimestamp(),
+      });
+    });
+  } catch (err) {
+    if (err instanceof Error && !err.message.toLowerCase().includes('permission')) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.UPDATE, `deliveryConfirmations/${request.id}`);
   }
 }
 
