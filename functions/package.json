@@ -5,10 +5,11 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "deploy": "firebase deploy --only functions --project tangential-yew-pdrm3"
+    "deploy": "firebase deploy --only functions --project tangential-yew-pdrm3",
+    "test": "npm run build && node --test test/portalPolicy.test.cjs"
   },
   "engines": {
-    "node": "20"
+    "node": "22"
   },
   "main": "lib/index.js",
   "dependencies": {

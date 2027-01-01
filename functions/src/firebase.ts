@@ -11,3 +11,6 @@ if (getApps().length === 0) {
 
 export const db = getFirestore(DATABASE_ID);
 export const messaging = getMessaging();
+
+// Same Firebase project, independently named Firestore database used by the delivery website.
+export const deliveryPortalDb = getFirestore('ai-studio-18322687-ff45-4377-8ace-9aa338015782');
